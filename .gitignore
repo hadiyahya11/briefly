@@ -1,0 +1,19 @@
+data/
+
+#Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+#virtual env
+.env
+.venv/
+env/
+
+#vector db
+qdrant_storage/
+
+#OS generated files
+.DS_Store
+#Packaging
+*.egg-info/

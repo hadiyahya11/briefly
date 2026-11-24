@@ -1,0 +1,11 @@
+feedparser
+trafilatura
+httpx
+pyyaml
+qdrant-client[fastembed]
+scikit-learn
+google-genai
+pydantic
+python-telegram-bot[job-queue]
+python-dotenv
+pytest

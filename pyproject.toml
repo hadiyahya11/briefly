@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "briefly"
+version = "0.1.0"
+description = "Telegram bot that sends daily cross-source news recaps you can chat about"
+requires-python = ">=3.11"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# ship non-Python files that live inside the package
+[tool.setuptools.package-data]
+briefly = ["sources.yaml"]
