@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
 import httpx
+import trafilatura
 
 from briefly import db
 from briefly.sources import Feed, Topic
@@ -27,6 +28,7 @@ MAX_WORKERS = 8
 USER_AGENT = "Briefly/0.1 (news digest bot)"
 HASH_PREFIX_LEN = 1000
 MAX_ENTRY_AGE = timedelta(days=3)  # older feed items are useless for a daily digest
+MAX_PAGE_BYTES = 5_000_000  # skip huge pages; real articles are a few hundred KB
 
 _HTML_TAG = re.compile(r"<[^>]+>")
 
@@ -111,6 +113,49 @@ def fetch_feed(client: httpx.Client, feed: Feed) -> list:
         )
     return parsed.entries
 
+
+def extract_text(client: httpx.Client, url: str) -> str:
+    """Download an article page and return its main text (no menus, ads, cookie banners).
+
+    Never raises: on any failure (HTTP error, non-HTML content, page too big,
+    nothing extracted) it logs and returns ``""``, and the caller falls back to
+    the feed summary.
+
+    Runs in worker threads, so it must not touch the sqlite3 connection.
+    """
+    try:
+        response = client.get(url)
+        response.raise_for_status()  # 404/403/500 pages become exceptions
+    except httpx.HTTPError as exc:
+        logger.warning("article %s failed: %s", url, exc)
+        return ""
+
+    # Hacker News often links to PDFs, images or videos; "html" also matches application/xhtml+xml
+    content_type = response.headers.get("content-type", "").lower()
+    if "html" not in content_type:
+        logger.debug("article %s skipped: not HTML (%s)", url, content_type)
+        return ""
+    if len(response.content) > MAX_PAGE_BYTES:
+        logger.debug("article %s skipped: too big (%d bytes)", url, len(response.content))
+        return ""
+
+    try:
+        # bytes, not response.text: trafilatura detects the page's encoding from the HTML itself
+        text = trafilatura.extract(
+            response.content,
+            url=url,
+            include_comments=False,
+            include_tables=False,
+        
+        )
+    except Exception as exc:  # malformed HTML can make the parser raise; keep the "never raises" promise
+        logger.warning("article %s extraction failed: %s", url, exc)
+        return ""
+
+    if not text:
+        logger.debug("article %s: nothing extracted", url)
+        return ""
+    return text.strip()
 
 @dataclass(frozen=True)
 class Candidate:
