@@ -14,3 +14,6 @@ where = ["src"]
 # ship non-Python files that live inside the package
 [tool.setuptools.package-data]
 briefly = ["sources.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
