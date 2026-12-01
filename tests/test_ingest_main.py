@@ -1,3 +1,4 @@
+import re
 from collections import Counter, defaultdict
 
 import pytest
@@ -70,6 +71,61 @@ def test_format_report_empty_stats_gives_header_and_zero_total():
 
     assert body_rows(report) == []
     assert total_values(report) == [0] * len(COLUMNS)
+
+
+def column_ends(line: str) -> list[int]:
+    """End index of each whitespace-separated token in the line."""
+    return [m.end() for m in re.finditer(r"\S+", line)]
+
+
+LONG_SOURCE = "The Extremely Long Name Of A News Outlet"  # 40 chars, wider than the old 24
+
+
+def test_format_report_long_source_keeps_every_line_the_same_length():
+    stats = make_stats({
+        ("ai", LONG_SOURCE): {"entries": 12, "new": 3},
+        ("ai", "BBC"): {"entries": 5, "known": 5},
+    })
+
+    lines = format_report(stats).splitlines()
+
+    assert len({len(line) for line in lines}) == 1
+
+
+def test_format_report_long_source_is_not_truncated():
+    stats = make_stats({("ai", LONG_SOURCE): {"entries": 1}, ("ai", "BBC"): {"entries": 1}})
+
+    assert any(LONG_SOURCE in row for row in body_rows(format_report(stats)))
+
+
+def test_format_report_long_source_numeric_columns_line_up():
+    """The last len(COLUMNS) tokens of the header, every row and TOTAL end at the same positions."""
+    stats = make_stats({
+        ("ai", LONG_SOURCE): {"entries": 120, "skipped_old_or_invalid": 7, "new": 3},
+        ("ai", "BBC"): {"entries": 5, "known": 5},
+        ("science", "Nature"): {"entries": 1, "short_text": 1},
+    })
+
+    lines = format_report(stats).splitlines()
+    table = [lines[0], *body_rows("\n".join(lines)), lines[-1]]
+
+    ends = {tuple(column_ends(line)[-len(COLUMNS):]) for line in table}
+    assert len(ends) == 1
+
+
+def test_format_report_long_topic_keeps_every_line_the_same_length():
+    stats = make_stats({("a_very_long_topic_key", "A"): {"new": 1}, ("ai", "B"): {"new": 2}})
+
+    lines = format_report(stats).splitlines()
+
+    assert len({len(line) for line in lines}) == 1
+
+
+def test_format_report_empty_stats_lines_have_the_same_length():
+    lines = format_report(make_stats({})).splitlines()
+
+    assert len(lines) == 4  # header, separator, separator, TOTAL
+    assert len({len(line) for line in lines}) == 1
 
 
 # ---------------------------------------------------------------- main

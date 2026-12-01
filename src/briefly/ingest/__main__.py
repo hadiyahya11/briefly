@@ -25,16 +25,26 @@ COLUMNS = (
 
 
 def format_report(stats: Stats) -> str:
-    """Render the stats as a table: one row per (topic, source), then a TOTAL row."""
-    header = f"{'topic':<9}{'source':<24}" + "".join(f"{title:>9}" for _, title in COLUMNS)
+    """Render the stats as a table: one row per (topic, source), then a TOTAL row.
+
+    The topic and source columns are as wide as their longest value, so long
+    outlet names never push a row out of line.
+    """
+    topic_w = max([len("topic"), len("TOTAL"), *(len(topic) for topic, _ in stats)]) + 2
+    source_w = max([len("source"), *(len(source) for _, source in stats)]) + 2
+
+    def row(topic: str, source: str, values) -> str:
+        return f"{topic:<{topic_w}}{source:<{source_w}}" + "".join(f"{v:>9}" for v in values)
+
+    header = row("topic", "source", (title for _, title in COLUMNS))
     lines = [header, "-" * len(header)]
     for topic, source in sorted(stats):
         counts = stats[(topic, source)]
-        lines.append(f"{topic:<9}{source:<24}" + "".join(f"{counts[key]:>9}" for key, _ in COLUMNS))
+        lines.append(row(topic, source, (counts[key] for key, _ in COLUMNS)))
 
     totals = sum(stats.values(), Counter())
     lines.append("-" * len(header))
-    lines.append(f"{'TOTAL':<33}" + "".join(f"{totals[key]:>9}" for key, _ in COLUMNS))
+    lines.append(row("TOTAL", "", (totals[key] for key, _ in COLUMNS)))
     return "\n".join(lines)
 
 
