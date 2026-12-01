@@ -9,6 +9,7 @@ import logging
 import random
 import re
 import sqlite3
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ import httpx
 import trafilatura
 
 from briefly import db
-from briefly.sources import Feed, Topic
+from briefly.sources import Feed, Topic, load_sources
 
 # Software practice: log events with a message instead of using print()
 logger = logging.getLogger(__name__)
@@ -313,3 +314,33 @@ def download_and_store(
 
             if done % 50 == 0:
                 logger.info("%d/%d articles processed", done, len(candidates))
+
+
+def ingest_all(conn: sqlite3.Connection, topics: list[Topic] | None = None) -> Stats:
+    """Run one full ingestion: read every feed, download new articles, store them.
+
+    This is the module's entry point (used by ``python -m briefly.ingest`` and,
+    later, the bot's scheduled job). ``topics`` defaults to everything in
+    sources.yaml; pass a subset to ingest only some topics.
+
+    Must run in the thread that created ``conn``: sqlite3 connections can't be
+    shared across threads.
+
+    Returns per-(topic, source) counts; see ``collect_candidates`` and
+    ``download_and_store`` for the keys.
+    """
+    if topics is None:
+        topics = load_sources()
+
+    start = time.perf_counter()
+    with make_client() as client:
+        candidates, stats = collect_candidates(client, conn, topics)
+        logger.info("%d new candidates to download", len(candidates))
+        download_and_store(client, conn, candidates, stats)
+
+    totals = sum(stats.values(), Counter())  # add the per-source counters together
+    logger.info(
+        "ingestion done in %.1f s: %d new, %d duplicates, %d without text",
+        time.perf_counter() - start, totals["new"], totals["duplicate"], totals["no_text"],
+    )
+    return stats

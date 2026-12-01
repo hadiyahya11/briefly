@@ -50,26 +50,43 @@ def load_sources(path: Path = config.SOURCES_FILE) -> list[Topic]:
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}  # safe_load: never executes YAML tags
 
+    # Check each value's type before using it, so a mistyped YAML file raises
+    # a ValueError naming the bad entry instead of an AttributeError/TypeError.
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping at the top level")
     raw_topics = data.get("topics")
     if not isinstance(raw_topics, dict) or not raw_topics:
         raise ValueError(f"{path}: expected a non-empty 'topics' mapping")
 
     topics = []
     for key, spec in raw_topics.items():
+        if not isinstance(key, str):
+            raise ValueError(f"{path}: topic id {key!r} must be a string")
         spec = spec or {}
+        if not isinstance(spec, dict):
+            raise ValueError(f"{path}: topic '{key}' must be a mapping with 'label' and 'feeds'")
         raw_feeds = spec.get("feeds") or []
+        if not isinstance(raw_feeds, list):
+            raise ValueError(f"{path}: topic '{key}': 'feeds' must be a list")
         if not raw_feeds:
             raise ValueError(f"{path}: topic '{key}' has no feeds")
 
         feeds = []
         for i, feed in enumerate(raw_feeds):
-            name, url = (feed or {}).get("name"), (feed or {}).get("url")
+            feed = feed or {}
+            if not isinstance(feed, dict):
+                raise ValueError(f"{path}: topic '{key}', feed #{i + 1} must be a mapping with 'name' and 'url'")
+            name, url = feed.get("name"), feed.get("url")
             if not name or not url:
                 raise ValueError(f"{path}: topic '{key}', feed #{i + 1} needs both 'name' and 'url'")
+            if not isinstance(name, str) or not isinstance(url, str):
+                raise ValueError(f"{path}: topic '{key}', feed #{i + 1}: 'name' and 'url' must be strings")
             if not url.startswith(("http://", "https://")):
                 raise ValueError(f"{path}: topic '{key}', feed '{name}' has a non-http URL: {url}")
             feeds.append(Feed(name=name, url=url))
 
-        # fall back to the id ("ai" -> "Ai") so a missing label isn't fatal
-        topics.append(Topic(key=key, label=spec.get("label") or key.title(), feeds=tuple(feeds)))
+        label = spec.get("label") or key.title()  # "ai" -> "Ai" so a missing label isn't fatal
+        if not isinstance(label, str):
+            raise ValueError(f"{path}: topic '{key}': 'label' must be a string")
+        topics.append(Topic(key=key, label=label, feeds=tuple(feeds)))
     return topics
