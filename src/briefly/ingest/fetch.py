@@ -6,9 +6,11 @@ download and extract the new ones in parallel, then insert them and report count
 import hashlib
 import html
 import logging
+import random
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -29,6 +31,7 @@ USER_AGENT = "Briefly/0.1 (news digest bot)"
 HASH_PREFIX_LEN = 1000
 MAX_ENTRY_AGE = timedelta(days=3)  # older feed items are useless for a daily digest
 MAX_PAGE_BYTES = 5_000_000  # skip huge pages; real articles are a few hundred KB
+MIN_TEXT_CHARS = 500  # below this, extraction probably missed the article (paywall, video page)
 
 _HTML_TAG = re.compile(r"<[^>]+>")
 
@@ -146,7 +149,6 @@ def extract_text(client: httpx.Client, url: str) -> str:
             url=url,
             include_comments=False,
             include_tables=False,
-        
         )
     except Exception as exc:  # malformed HTML can make the parser raise; keep the "never raises" promise
         logger.warning("article %s extraction failed: %s", url, exc)
@@ -248,3 +250,66 @@ def collect_candidates(
                     counts["to_download"] += 1
 
     return candidates, stats
+
+
+def store_article(conn: sqlite3.Connection, candidate: Candidate, text: str) -> bool:
+    """Insert one downloaded article; return True if it was new, False if a duplicate.
+
+    ``text`` is what ``extract_text`` returned, possibly ``""``. It's stored as
+    is, so real full text stays distinguishable from a fallback; the hash uses
+    the feed summary when there's no text.
+
+    Runs in the main thread: it uses the sqlite3 connection, which must not be
+    shared across threads. Each article commits on its own, so a long run never
+    holds the write lock and a crash keeps everything stored before it.
+    """
+    with conn:
+        return db.insert_article(
+            conn,
+            url=candidate.url,
+            content_hash=content_hash(candidate.title, text or candidate.summary),
+            topic=candidate.topic,
+            source=candidate.source,
+            title=candidate.title,
+            summary=candidate.summary,
+            text=text,
+            published_at=candidate.published_at,
+        )
+
+
+def download_and_store(
+    client: httpx.Client, conn: sqlite3.Connection, candidates: list[Candidate], stats: Stats
+) -> None:
+    """Download all candidates' pages in parallel and store each article.
+
+    Worker threads only run ``extract_text`` (network and parsing). Results are
+    handled here, in the main thread, as they complete: ``store_article`` writes
+    to SQLite and ``stats`` gets per-(topic, source) counts for ``new``,
+    ``duplicate``, ``no_text`` and ``short_text``.
+    """
+    # spread requests across outlets instead of hitting one site with every worker;
+    # shuffle a copy so the caller's list isn't reordered
+    candidates = random.sample(candidates, k=len(candidates))
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        future_to_candidate = {
+            pool.submit(extract_text, client, candidate.url): candidate for candidate in candidates
+        }
+        for done, future in enumerate(as_completed(future_to_candidate), start=1):
+            candidate = future_to_candidate[future]
+            try:
+                text = future.result()
+            except Exception:  # extract_text shouldn't raise; don't let a bug stop the run
+                logger.exception("article %s: unexpected error", candidate.url)
+                text = ""
+
+            counts = stats[(candidate.topic, candidate.source)]
+            if not text:
+                counts["no_text"] += 1
+            elif len(text) < MIN_TEXT_CHARS:
+                counts["short_text"] += 1
+
+            counts["new" if store_article(conn, candidate, text) else "duplicate"] += 1
+
+            if done % 50 == 0:
+                logger.info("%d/%d articles processed", done, len(candidates))
