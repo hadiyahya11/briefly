@@ -43,12 +43,12 @@ def test_format_report_rows_are_sorted_by_topic_then_source():
 
 
 def test_format_report_total_sums_each_column():
-    stats = make_stats({
-        ("ai", "A"): {"entries": 10, "known": 3, "new": 6, "no_text": 1},
-        ("science", "B"): {"entries": 5, "skipped_old_or_invalid": 2, "new": 2, "duplicate": 1, "short_text": 1},
-    })
+    a = {"entries": 10, "known": 3, "new": 6, "no_text": 1, "summary_only": 2}
+    b = {"entries": 5, "skipped_old_or_invalid": 2, "new": 2, "duplicate": 1, "short_text": 1}
+    stats = make_stats({("ai", "A"): a, ("science", "B"): b})
 
-    assert total_values(format_report(stats)) == [15, 2, 3, 8, 1, 1, 1]
+    expected = [a.get(key, 0) + b.get(key, 0) for key, _ in COLUMNS]
+    assert total_values(format_report(stats)) == expected
 
 
 def test_format_report_missing_keys_show_zero():
@@ -57,7 +57,16 @@ def test_format_report_missing_keys_show_zero():
     row = body_rows(format_report(stats))[0]
 
     values = [int(v) for v in row.split()[2:]]
-    assert values == [0, 0, 0, 4, 0, 0, 0]
+    assert values == [4 if key == "new" else 0 for key, _ in COLUMNS]
+
+
+def test_format_report_shows_summary_only_count():
+    stats = make_stats({("science", "Phys.org"): {"new": 3, "summary_only": 3}})
+
+    header = format_report(stats).splitlines()[0].split()
+    row = body_rows(format_report(stats))[0].split()
+
+    assert row[header.index("summary")] == "3"
 
 
 def test_format_report_has_one_column_per_stat():

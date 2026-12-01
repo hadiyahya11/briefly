@@ -4,11 +4,14 @@
 # bot commands. Keep ids short, lowercase, without spaces.
 #   label: human-readable name shown in Telegram
 #   feeds: RSS/Atom feeds; `name` is the outlet shown as the source of a story
+#          optional `full_text: false` keeps only the feed summary, for outlets
+#          whose article pages can't be fetched
 #
 # Cross-source clustering only works when two or more outlets in a topic cover
 # the same events, so each topic mixes specialist outlets with general ones
 # (BBC, The Guardian) that overlap with them.
-# All URLs were checked to respond on 2026-10-18.
+# All URLs were checked to respond on 2026-10-18. Extraction quality per
+# outlet was checked on 2026-12-01 (see PROGRESS.md).
 
 topics:
   ai:
@@ -36,6 +39,7 @@ topics:
         url: https://www.sciencedaily.com/rss/all.xml
       - name: Phys.org
         url: https://phys.org/rss-feed/
+        full_text: false  # blocks all non-browser clients (403/400); summaries are ~350 chars
       - name: Quanta Magazine
         url: https://api.quantamagazine.org/feed/
       - name: Nature

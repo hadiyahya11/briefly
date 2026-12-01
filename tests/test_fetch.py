@@ -271,6 +271,84 @@ def test_create_candidate_missing_summary_gives_empty_string():
     assert create_candidate(entry, "ai", "Outlet", now=NOW).summary == ""
 
 
+def test_create_candidate_full_text_defaults_to_true():
+    entry = one_entry(title="T", link="https://e.com/a", pub_date=rfc822(NOW))
+
+    assert create_candidate(entry, "ai", "Outlet", now=NOW).full_text is True
+
+
+def test_create_candidate_passes_full_text_false_through():
+    entry = one_entry(title="T", link="https://e.com/a", pub_date=rfc822(NOW))
+
+    assert create_candidate(entry, "ai", "Outlet", now=NOW, full_text=False).full_text is False
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://www.bbc.co.uk/sport/football/videos/abc123",
+        "https://www.theguardian.com/football/video/2026/nov/30/highlights",
+        "https://example.com/VIDEO/clip",
+        "https://example.com/news/Videos/",
+        "https://example.com/video",
+        "https://example.com/a/video?id=3",
+    ],
+)
+def test_create_candidate_skips_video_pages(link):
+    entry = one_entry(title="Highlights", link=link, pub_date=rfc822(NOW))
+
+    assert create_candidate(entry, "sports", "Outlet", now=NOW) is None
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://example.com/videogames/review",
+        "https://example.com/news/video-game-review",
+        "https://example.com/news/videos2026/x",
+        "https://example.com/news/myvideo",
+        "https://example.com/news/story?format=video",
+        "https://video.example.com/news/story",
+    ],
+)
+def test_create_candidate_keeps_urls_that_only_contain_video(link):
+    entry = one_entry(title="Story", link=link, pub_date=rfc822(NOW))
+
+    assert create_candidate(entry, "ai", "Outlet", now=NOW) is not None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Author Correction: Quantum dots in a bottle",
+        "Publisher Correction: Quantum dots in a bottle",
+        "Retraction Note: Quantum dots in a bottle",
+        "AUTHOR CORRECTION: shouting",
+        "retraction note: lower case",
+        "  Author   Correction:  extra spaces",
+    ],
+)
+def test_create_candidate_skips_correction_notices(title):
+    entry = one_entry(title=title, link="https://nature.com/articles/x", pub_date=rfc822(NOW))
+
+    assert create_candidate(entry, "science", "Nature", now=NOW) is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Why the author correction process is broken",
+        "Correction: a story about something",
+        "Retraction notes pile up at journals",
+        "Video games are art",
+    ],
+)
+def test_create_candidate_keeps_titles_that_only_mention_corrections(title):
+    entry = one_entry(title=title, link="https://e.com/a", pub_date=rfc822(NOW))
+
+    assert create_candidate(entry, "science", "Outlet", now=NOW) is not None
+
+
 # ---------------------------------------------------------------- fetch_feed
 
 FEED = Feed(name="Outlet", url="https://feeds.example.com/rss")
@@ -481,6 +559,37 @@ def test_collect_candidates_dedupes_same_url_across_feeds_first_topic_wins(make_
     assert stats[("science", "B")] == Counter(entries=2, known=1, to_download=1)
 
 
+def test_collect_candidates_passes_feed_full_text_flag(make_mock_client, conn):
+    client = feed_server(make_mock_client, {
+        "https://a.example.com/rss": rss(item(title="A", link="https://a.example.com/1", pub_date=recent())),
+        "https://b.example.com/rss": rss(item(title="B", link="https://b.example.com/1", pub_date=recent())),
+    })
+    topics = [Topic(key="science", label="Science", feeds=(
+        Feed("Full", "https://a.example.com/rss"),
+        Feed("SummaryOnly", "https://b.example.com/rss", full_text=False),
+    ))]
+
+    candidates, _ = collect_candidates(client, conn, topics)
+
+    assert {c.source: c.full_text for c in candidates} == {"Full": True, "SummaryOnly": False}
+
+
+def test_collect_candidates_counts_video_and_correction_entries_as_skipped(make_mock_client, conn):
+    client = feed_server(make_mock_client, {
+        "https://a.example.com/rss": rss(
+            item(title="Story", link="https://a.example.com/news/1", pub_date=recent()),
+            item(title="Clip", link="https://a.example.com/videos/2", pub_date=recent()),
+            item(title="Author Correction: X", link="https://a.example.com/news/3", pub_date=recent()),
+        ),
+    })
+    topics = [Topic(key="ai", label="AI", feeds=(Feed("A", "https://a.example.com/rss"),))]
+
+    candidates, stats = collect_candidates(client, conn, topics)
+
+    assert [c.url for c in candidates] == ["https://a.example.com/news/1"]
+    assert stats[("ai", "A")] == Counter(entries=3, skipped_old_or_invalid=2, to_download=1)
+
+
 @pytest.mark.parametrize("failure", [404, 500, httpx.ConnectError("refused")], ids=["404", "500", "connect-error"])
 def test_collect_candidates_broken_feed_does_not_stop_others(make_mock_client, conn, failure):
     client = feed_server(make_mock_client, {
@@ -653,6 +762,92 @@ def test_download_and_store_empty_list(make_mock_client, conn):
 
     assert db.count_articles(conn) == {}
     assert stats == {}
+
+
+def recording_server(make_mock_client, pages: dict[str, bytes]):
+    """Like article_server, but records every requested URL (in a list it returns too)."""
+    requested = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        return html_response(pages[str(request.url)])
+
+    return make_mock_client(handler), requested
+
+
+def test_download_and_store_summary_only_candidate_is_not_downloaded(make_mock_client, conn, monkeypatch):
+    calls = []
+    real_extract = fetch.extract_text
+    monkeypatch.setattr(fetch, "extract_text", lambda client, url: calls.append(url) or real_extract(client, url))
+    candidate = make_candidate(1, full_text=False)
+    client, requested = recording_server(make_mock_client, {})
+
+    download_and_store(client, conn, [candidate], defaultdict(Counter))
+
+    assert requested == []
+    assert calls == []
+
+
+def test_download_and_store_summary_only_stores_empty_text_and_summary_hash(make_mock_client, conn):
+    candidate = make_candidate(1, full_text=False)
+    client, _ = recording_server(make_mock_client, {})
+
+    download_and_store(client, conn, [candidate], defaultdict(Counter))
+
+    row = stored_rows(conn)[candidate.url]
+    assert row["text"] == ""
+    assert row["summary"] == candidate.summary
+    assert row["content_hash"] == content_hash(candidate.title, candidate.summary)
+
+
+def test_download_and_store_summary_only_counts_new_not_no_text(make_mock_client, conn):
+    candidate = make_candidate(1, full_text=False)
+    client, _ = recording_server(make_mock_client, {})
+    stats = defaultdict(Counter)
+
+    download_and_store(client, conn, [candidate], stats)
+
+    assert stats[("ai", "Outlet")] == Counter(new=1, summary_only=1)
+
+
+def test_download_and_store_summary_only_duplicate_is_counted(make_mock_client, conn):
+    first = make_candidate(1, full_text=False, title="Same", summary="Same summary")
+    second = make_candidate(2, full_text=False, title="Same", summary="Same summary")
+    client, _ = recording_server(make_mock_client, {})
+    stats = defaultdict(Counter)
+
+    download_and_store(client, conn, [first, second], stats)
+
+    assert len(stored_rows(conn)) == 1
+    assert stats[("ai", "Outlet")] == Counter(new=1, duplicate=1, summary_only=2)
+
+
+def test_download_and_store_mixed_full_and_summary_only(make_mock_client, conn, article_html):
+    full = [make_candidate(n, source="Full") for n in range(3)]
+    summary_only = [make_candidate(n, source="Blocked", full_text=False) for n in range(3, 6)]
+    candidates = [c for pair in zip(full, summary_only) for c in pair]  # interleaved
+    client, requested = recording_server(make_mock_client, {c.url: article_html for c in full})
+    stats = defaultdict(Counter)
+
+    download_and_store(client, conn, candidates, stats)
+
+    assert sorted(requested) == sorted(c.url for c in full)
+    rows = stored_rows(conn)
+    assert set(rows) == {c.url for c in candidates}
+    assert all("layered ceramic separator" in rows[c.url]["text"] for c in full)
+    assert all(rows[c.url]["text"] == "" for c in summary_only)
+    assert stats[("ai", "Full")] == Counter(new=3)
+    assert stats[("ai", "Blocked")] == Counter(new=3, summary_only=3)
+
+
+def test_download_and_store_with_summary_only_does_not_reorder_callers_list(make_mock_client, conn, article_html):
+    candidates = [make_candidate(n, full_text=bool(n % 2)) for n in range(10)]
+    original = list(candidates)
+    client, _ = recording_server(make_mock_client, {c.url: article_html for c in candidates})
+
+    download_and_store(client, conn, candidates, defaultdict(Counter))
+
+    assert candidates == original
 
 
 # ---------------------------------------------------------------- ingest_all

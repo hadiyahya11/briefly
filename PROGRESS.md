@@ -7,7 +7,7 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | # | Milestone | Status |
 |---|---|---|
 | 0 | Rename and clean up (package, deps, env, CLAUDE.md) | Done |
-| 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | In progress (steps 1–9 and 11 done; step 10 left) |
+| 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | Done (2026-12-01) |
 | 2 | Index and clustering | Not started |
 | 3 | Digest (Gemini) | Not started |
 | 4 | Telegram bot | Not started |
@@ -33,10 +33,16 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 7. **`extract_text`:** downloads an article page with the shared client and skips non-HTML content and pages over 5 MB. It runs `trafilatura.extract` (no comments or tables; `favor_precision` was removed because texts came out short) and never raises: a failure returns `""`. Test findings: most outlets extract well. Nature is paywalled (about 400 characters), Phys.org returns 403 to our User-Agent, and Ars, The Verge and TechCrunch came out shortish.
 8. **`store_article` / `download_and_store`:** a `ThreadPoolExecutor` (8 workers, candidates shuffled across outlets) runs `extract_text`. The main thread stores each result with its own commit. `text` is stored as extracted, possibly empty, and the hash falls back to the summary. Stats gain `new`, `duplicate`, `no_text` and `short_text`. Full run: 343 articles in 24 s, 30 with no text and 21 short. A second run found 1 new article.
 9. **`ingest_all` and `python -m briefly.ingest`:** `ingest_all(conn, topics=None)` is the entry point the bot will reuse. The CLI (`ingest/__main__.py`) has `--topic` and `-v`, and prints a per-source table with a TOTAL row plus the article counts in the database. Checked: a second run gives 0 new, and the CLI works from any directory.
+10. **Extraction quality check (2026-12-01):** 325 articles from 16 sources. **99% of articles from full-text sources have ≥500 characters** (89.8% overall, counting summary-only Phys.org), and a second run adds 0 duplicates. Both M1 criteria pass. Changes made:
+    - **Phys.org** blocks every non-browser client (403/400) by policy, so it's `full_text: false` in `sources.yaml`: pages aren't downloaded and the feed summary (about 350 characters) is kept. This uses the new `Feed.full_text` / `Candidate.full_text` fields and the `summary_only` stat.
+    - **Video pages** (`/video/`, `/videos/` in the URL; BBC, BBC Sport, Guardian) are skipped in `create_candidate`. They were 20 of the 21 short texts.
+    - **Nature correction notices** (titles starting with "Author/Publisher Correction:", "Retraction Note:") are skipped. The rest of Nature's feed is news and comment with full text, so there's no paywall problem.
+    - `favor_precision` stays off: Ars, The Verge and TechCrunch now give full articles.
+    - Accepted noise, to handle later if it hurts clustering or summaries: footers ("Related topics", newsletter sign-ups), the "Sponsored" prefix on some MIT TR pieces, and very long list pages (Guardian Cyber Monday deals at 134k characters, ESPN rankings). M2 embeds title + first paragraph, so long texts don't matter there; M3 should truncate texts in prompts.
 11. **Tests:** 132 pytest tests in `tests/` (sources, db, fetch, CLI), with no network (`httpx.MockTransport`) and temporary DBs. The `test-writer` subagent writes them after each reviewed step. `load_sources` now type-checks the YAML (found by a test).
 
-## Next steps (M1)
-10. Verify: a second run adds ≈0 articles. Check average text length per source and drop outlets that extract badly.
+## Next steps
+Milestone 2: index and clustering (embed into Qdrant, hybrid search, per-topic clustering CLI, tune the threshold).
 
 ## Design decisions
 - **SQLite and Qdrant together:** SQLite is the source of truth (articles, clusters, digests, message map, chat history). Qdrant is a search index that can be rebuilt from it, linked by the article `id`.

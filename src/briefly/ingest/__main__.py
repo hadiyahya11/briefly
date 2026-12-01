@@ -21,6 +21,7 @@ COLUMNS = (
     ("duplicate", "dup"),
     ("no_text", "no_text"),
     ("short_text", "short"),
+    ("summary_only", "summary"),
 )
 
 
