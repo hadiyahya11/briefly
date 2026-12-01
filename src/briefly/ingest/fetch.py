@@ -36,6 +36,11 @@ MIN_TEXT_CHARS = 500  # below this, extraction probably missed the article (payw
 
 _HTML_TAG = re.compile(r"<[^>]+>")
 
+# entries that are never worth a story: video clips (no text to summarize) and
+# journal correction notices (Nature's feed mixes them in with its news)
+SKIP_URL_SEGMENTS = frozenset({"video", "videos"})
+SKIP_TITLE_PREFIXES = ("author correction:", "publisher correction:", "retraction note:")
+
 # query parameters that only track the click and never change the page
 TRACKING_PARAM_PREFIXES = ("utm_", "at_")  # at_* is BBC's tracking
 TRACKING_PARAMS = frozenset({"fbclid", "gclid", "ref", "ref_src", "cmpid", "ocid"})
@@ -160,6 +165,7 @@ def extract_text(client: httpx.Client, url: str) -> str:
         return ""
     return text.strip()
 
+
 @dataclass(frozen=True)
 class Candidate:
     """A feed entry that may become an article, before its page is downloaded."""
@@ -170,6 +176,7 @@ class Candidate:
     title: str
     summary: str  # plain text, HTML stripped
     published_at: datetime  # timezone-aware UTC
+    full_text: bool = True  # False: don't download the page, keep the summary only
 
 
 def clean_html(s: str) -> str:
@@ -189,16 +196,26 @@ def _entry_published_at(entry, now: datetime) -> datetime:
     return min(datetime(*parsed[:6], tzinfo=timezone.utc), now)
 
 
-def create_candidate(entry, topic: str, source: str, now: datetime | None = None) -> Candidate | None:
+def _is_unwanted(url: str, title: str) -> bool:
+    """True for video pages and correction notices (see ``SKIP_*`` above)."""
+    if SKIP_URL_SEGMENTS.intersection(urlsplit(url).path.lower().split("/")):
+        return True
+    return title.lower().startswith(SKIP_TITLE_PREFIXES)
+
+
+def create_candidate(
+    entry, topic: str, source: str, now: datetime | None = None, full_text: bool = True
+) -> Candidate | None:
     """Build a ``Candidate`` from a feedparser entry, or return None to skip it.
 
-    Entries are skipped when they have no link or title, or are older than
-    ``MAX_ENTRY_AGE``. ``now`` can be passed by tests to get stable results.
+    Entries are skipped when they have no link or title, are older than
+    ``MAX_ENTRY_AGE``, or are video pages / correction notices. ``now`` can be
+    passed by tests to get stable results; ``full_text`` comes from the feed.
     """
     now = now or datetime.now(timezone.utc)
     link = (entry.get("link") or "").strip()
     title = " ".join((entry.get("title") or "").split())
-    if not link or not title:
+    if not link or not title or _is_unwanted(link, title):
         return None
 
     published_at = _entry_published_at(entry, now)
@@ -212,6 +229,7 @@ def create_candidate(entry, topic: str, source: str, now: datetime | None = None
         title=title,
         summary=clean_html(entry.get("summary") or ""),
         published_at=published_at,
+        full_text=full_text,
     )
 
 
@@ -240,7 +258,9 @@ def collect_candidates(
             counts = stats[(topic.key, feed.name)]
             for entry in fetch_feed(client, feed):
                 counts["entries"] += 1
-                candidate = create_candidate(entry, topic=topic.key, source=feed.name)
+                candidate = create_candidate(
+                    entry, topic=topic.key, source=feed.name, full_text=feed.full_text
+                )
                 if candidate is None:
                     counts["skipped_old_or_invalid"] += 1
                 elif candidate.url in seen_urls or db.url_exists(conn, candidate.url):
@@ -287,10 +307,20 @@ def download_and_store(
     handled here, in the main thread, as they complete: ``store_article`` writes
     to SQLite and ``stats`` gets per-(topic, source) counts for ``new``,
     ``duplicate``, ``no_text`` and ``short_text``.
+
+    Candidates from ``full_text: false`` feeds aren't downloaded: they're stored
+    right away with the summary only and counted as ``summary_only``.
     """
+    to_download = [c for c in candidates if c.full_text]
+    for candidate in candidates:
+        if not candidate.full_text:
+            counts = stats[(candidate.topic, candidate.source)]
+            counts["summary_only"] += 1
+            counts["new" if store_article(conn, candidate, "") else "duplicate"] += 1
+
     # spread requests across outlets instead of hitting one site with every worker;
     # shuffle a copy so the caller's list isn't reordered
-    candidates = random.sample(candidates, k=len(candidates))
+    candidates = random.sample(to_download, k=len(to_download))
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         future_to_candidate = {

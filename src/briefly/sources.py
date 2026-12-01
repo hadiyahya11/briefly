@@ -20,10 +20,15 @@ from briefly import config
 
 @dataclass(frozen=True)
 class Feed:
-    """One RSS/Atom feed. ``name`` is the outlet displayed as a story's source."""
+    """One RSS/Atom feed. ``name`` is the outlet displayed as a story's source.
+
+    ``full_text`` is False for outlets whose pages can't be fetched (they block
+    bots or are paywalled): their articles keep only the feed summary.
+    """
 
     name: str
     url: str
+    full_text: bool = True
 
 
 @dataclass(frozen=True)
@@ -83,7 +88,10 @@ def load_sources(path: Path = config.SOURCES_FILE) -> list[Topic]:
                 raise ValueError(f"{path}: topic '{key}', feed #{i + 1}: 'name' and 'url' must be strings")
             if not url.startswith(("http://", "https://")):
                 raise ValueError(f"{path}: topic '{key}', feed '{name}' has a non-http URL: {url}")
-            feeds.append(Feed(name=name, url=url))
+            full_text = feed.get("full_text", True)
+            if not isinstance(full_text, bool):
+                raise ValueError(f"{path}: topic '{key}', feed '{name}': 'full_text' must be true or false")
+            feeds.append(Feed(name=name, url=url, full_text=full_text))
 
         label = spec.get("label") or key.title()  # "ai" -> "Ai" so a missing label isn't fatal
         if not isinstance(label, str):

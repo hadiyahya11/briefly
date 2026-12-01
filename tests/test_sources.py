@@ -168,3 +168,80 @@ def test_packaged_sources_yaml_loads():
     assert topics, "packaged sources.yaml has no topics"
     assert all(topic.feeds for topic in topics)
     assert len({topic.key for topic in topics}) == len(topics)
+
+
+# ---------------------------------------------------------------- full_text
+
+def test_load_sources_full_text_defaults_to_true(tmp_path):
+    path = write_yaml(tmp_path, """
+        topics:
+          ai:
+            feeds:
+              - name: Outlet
+                url: https://example.com/rss
+    """)
+
+    assert load_sources(path)[0].feeds[0].full_text is True
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_load_sources_reads_full_text_flag(tmp_path, value):
+    path = write_yaml(tmp_path, f"""
+        topics:
+          ai:
+            feeds:
+              - name: Outlet
+                url: https://example.com/rss
+                full_text: {str(value).lower()}
+    """)
+
+    assert load_sources(path)[0].feeds[0].full_text is value
+
+
+def test_load_sources_full_text_is_per_feed(tmp_path):
+    path = write_yaml(tmp_path, """
+        topics:
+          ai:
+            feeds:
+              - name: Blocked
+                url: https://blocked.example.com/rss
+                full_text: false
+              - name: Open
+                url: https://open.example.com/rss
+    """)
+
+    feeds = load_sources(path)[0].feeds
+
+    assert [(f.name, f.full_text) for f in feeds] == [("Blocked", False), ("Open", True)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param('"no"', id="quoted-string"),
+        pytest.param('"false"', id="quoted-false"),
+        pytest.param("0", id="zero"),
+        pytest.param("1", id="one"),
+        pytest.param("null", id="null"),
+        pytest.param("[]", id="list"),
+    ],
+)
+def test_load_sources_rejects_non_bool_full_text(tmp_path, value):
+    path = write_yaml(tmp_path, f"""
+        topics:
+          ai:
+            feeds:
+              - name: Outlet
+                url: https://example.com/rss
+                full_text: {value}
+    """)
+
+    with pytest.raises(ValueError, match="'full_text' must be true or false"):
+        load_sources(path)
+
+
+def test_packaged_sources_yaml_only_physorg_is_summary_only():
+    feeds = [feed for topic in load_sources() for feed in topic.feeds]
+
+    assert {feed.name for feed in feeds if not feed.full_text} == {"Phys.org"}
+    assert all(feed.full_text is True for feed in feeds if feed.name != "Phys.org")
