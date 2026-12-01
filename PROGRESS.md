@@ -7,7 +7,7 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | # | Milestone | Status |
 |---|---|---|
 | 0 | Rename and clean up (package, deps, env, CLAUDE.md) | Done |
-| 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | In progress (steps 1–7 of 11 done) |
+| 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | In progress (steps 1–8 of 11 done) |
 | 2 | Index and clustering | Not started |
 | 3 | Digest (Gemini) | Not started |
 | 4 | Telegram bot | Not started |
@@ -30,13 +30,13 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 4. **`make_client` / `fetch_feed`:** one shared `httpx.Client` per run. `fetch_feed` downloads the XML (with `raise_for_status`), then calls `feedparser.parse`. It warns on `bozo` and never raises: a broken feed returns `[]`.
 5. **`Candidate` / `create_candidate`:** turns a feed entry into a typed candidate with a normalized URL, an HTML-free summary and a UTC `published_at` (falls back to now, future dates clamped). It skips entries without a link or title, and entries older than 3 days.
 6. **`collect_candidates`:** loops over topics and feeds. It skips URLs already in the DB and URLs already seen in this run (the first topic wins), and returns `(candidates, stats)` with per-(topic, source) counts. A first test run found 360 candidates, and every feed responded.
-7. **`extract_text`:** downloads an article page with the shared client and skips non-HTML content and pages over 5 MB. It runs `trafilatura.extract` (no comments or tables, `favor_precision=True`) and never raises: a failure returns `""`. Test findings: most outlets extract well. Nature is paywalled (about 400 characters), Phys.org returns 403 to our User-Agent, and Ars, The Verge and TechCrunch come out shortish (check `favor_precision`).
+7. **`extract_text`:** downloads an article page with the shared client and skips non-HTML content and pages over 5 MB. It runs `trafilatura.extract` (no comments or tables; `favor_precision` was removed because texts came out short) and never raises: a failure returns `""`. Test findings: most outlets extract well. Nature is paywalled (about 400 characters), Phys.org returns 403 to our User-Agent, and Ars, The Verge and TechCrunch came out shortish.
+8. **`store_article` / `download_and_store`:** a `ThreadPoolExecutor` (8 workers, candidates shuffled across outlets) runs `extract_text`. The main thread stores each result with its own commit. `text` is stored as extracted, possibly empty, and the hash falls back to the summary. Stats gain `new`, `duplicate`, `no_text` and `short_text`. Full run: 343 articles in 24 s, 30 with no text and 21 short. A second run found 1 new article.
 
 ## Next steps (M1)
-8. Parallel downloads (`ThreadPoolExecutor`), with all inserts in the main thread inside `with conn:`.
 9. `ingest_all(conn)` plus `ingest/__main__.py` (`python -m briefly.ingest` prints counts per topic and source).
 10. Verify: a second run adds ≈0 articles. Check average text length per source and drop outlets that extract badly.
-11. Tests in `tests/test_fetch.py` (no network): `normalize_url`, `content_hash`, entry parsing from an XML string, and DB dedupe with `tmp_path`.
+11. Tests (done by the `test-writer` subagent after each step) in `tests/test_fetch.py` (no network): `normalize_url`, `content_hash`, entry parsing from an XML string, and DB dedupe with `tmp_path`.
 
 ## Design decisions
 - **SQLite and Qdrant together:** SQLite is the source of truth (articles, clusters, digests, message map, chat history). Qdrant is a search index that can be rebuilt from it, linked by the article `id`.
