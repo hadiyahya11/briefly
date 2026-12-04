@@ -277,3 +277,110 @@ def test_articles_in_window_converts_non_utc_since(conn):
 def test_articles_in_window_rejects_naive_since(conn):
     with pytest.raises(ValueError, match="naive"):
         db.articles_in_window(conn, "ai", datetime(2026, 12, 1, 0, 0))
+
+
+# --- get_articles --------------------------------------------------------------
+
+def test_get_articles_returns_rows_in_order_of_ids(conn):
+    ids = insert_many(conn, 3)
+    wanted = [ids[2], ids[0], ids[1]]
+
+    assert [row["id"] for row in db.get_articles(conn, wanted)] == wanted
+
+
+def test_get_articles_returns_full_rows(conn):
+    insert(conn, summary="Sum", text="Body")
+
+    (row,) = db.get_articles(conn, [1])
+
+    assert (row["url"], row["title"], row["summary"], row["text"]) == ("https://example.com/a", "Title", "Sum", "Body")
+
+
+def test_get_articles_skips_unknown_ids(conn):
+    ids = insert_many(conn, 2)
+
+    rows = db.get_articles(conn, [9999, ids[1], 12345, ids[0]])
+
+    assert [row["id"] for row in rows] == [ids[1], ids[0]]
+
+
+@pytest.mark.parametrize("ids", [[], (), (i for i in ())], ids=["list", "tuple", "generator"])
+def test_get_articles_empty_input_returns_empty_list(conn, ids):
+    insert_many(conn, 2)
+
+    assert db.get_articles(conn, ids) == []
+
+
+def test_get_articles_accepts_generator(conn):
+    ids = insert_many(conn, 3)
+
+    rows = db.get_articles(conn, (i for i in reversed(ids)))
+
+    assert [row["id"] for row in rows] == list(reversed(ids))
+
+
+def test_get_articles_only_unknown_ids_returns_empty_list(conn):
+    insert_many(conn, 1)
+
+    assert db.get_articles(conn, [500, 501]) == []
+
+
+# --- reset_embedded / count_embedded -------------------------------------------
+
+def test_reset_embedded_clears_every_flag(conn):
+    ids = insert_many(conn, 3)
+    db.mark_embedded(conn, ids[:2])
+
+    db.reset_embedded(conn)
+
+    assert set(embedded_flags(conn).values()) == {0}
+
+
+def test_reset_embedded_returns_number_of_rows(conn):
+    ids = insert_many(conn, 3)
+    db.mark_embedded(conn, ids[:1])
+
+    assert db.reset_embedded(conn) == 3
+
+
+def test_reset_embedded_empty_db_returns_zero(conn):
+    assert db.reset_embedded(conn) == 0
+
+
+def test_reset_embedded_does_not_commit(tmp_path):
+    path = tmp_path / "commit.sqlite"
+    writer = db.connect(path)
+    db.init_db(writer)
+    ids = insert_many(writer, 1)
+    db.mark_embedded(writer, ids)
+    writer.commit()
+    reader = db.connect(path)
+    try:
+        db.reset_embedded(writer)
+        assert reader.execute("SELECT embedded FROM articles").fetchone()["embedded"] == 1
+
+        writer.commit()
+        assert reader.execute("SELECT embedded FROM articles").fetchone()["embedded"] == 0
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_count_embedded_empty_db(conn):
+    assert db.count_embedded(conn) == 0
+
+
+def test_count_embedded_counts_only_flagged_rows(conn):
+    ids = insert_many(conn, 4)
+    db.mark_embedded(conn, [ids[0], ids[3]])
+
+    assert db.count_embedded(conn) == 2
+
+
+def test_count_embedded_is_zero_after_reset(conn):
+    ids = insert_many(conn, 2)
+    db.mark_embedded(conn, ids)
+
+    db.reset_embedded(conn)
+
+    assert db.count_embedded(conn) == 0
