@@ -197,3 +197,34 @@ def articles_in_window(conn: sqlite3.Connection, topic: str, since: datetime) ->
         "SELECT * FROM articles WHERE topic = ? AND published_at >= ? ORDER BY published_at",
         (topic, to_utc_iso(since)),
     ).fetchall()
+
+
+def get_articles(conn: sqlite3.Connection, ids: Iterable[int]) -> list[sqlite3.Row]:
+    """Full article rows for ``ids``, in the order given; unknown ids are skipped.
+
+    ``WHERE id IN (...)`` returns rows in any order, so they're re-ordered to
+    follow ``ids`` (e.g. a ranked search result).
+    """
+    ids = list(ids)  # iterated several times below; a generator would be used up after the first
+    if not ids:
+        return []  # "IN ()" is a SQL syntax error
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(f"SELECT * FROM articles WHERE id IN ({placeholders})", ids).fetchall()
+    rows_by_id = {row["id"]: row for row in rows}
+    return [rows_by_id[i] for i in ids if i in rows_by_id]
+
+
+def reset_embedded(conn: sqlite3.Connection) -> int:
+    """Set ``embedded = 0`` on every article so the next indexing run redoes them all.
+
+    Returns the number of rows updated. Doesn't commit: wrap it in ``with conn:``.
+    """
+    return conn.execute("UPDATE articles SET embedded = 0").rowcount
+
+
+def count_embedded(conn: sqlite3.Connection) -> int:
+    """Number of articles marked as indexed (``embedded = 1``).
+
+    Compared with the Qdrant point count to detect the two stores drifting apart.
+    """
+    return conn.execute("SELECT COUNT(*) FROM articles WHERE embedded = 1").fetchone()[0]

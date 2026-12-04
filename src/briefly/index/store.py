@@ -251,3 +251,21 @@ def hybrid_search(
         )
         for point in response.points
     ]
+
+
+def reset_collection(client: QdrantClient) -> None:
+    """Delete the collection and recreate it empty (settings come from ``ensure_collection``).
+
+    Destructive, but safe: Qdrant only holds derived data. The caller must also
+    reset ``articles.embedded`` (``db.reset_embedded``) so everything is re-indexed.
+    """
+    if client.collection_exists(config.COLLECTION):
+        client.delete_collection(config.COLLECTION)
+    ensure_collection(client)
+
+
+def count_points(client: QdrantClient) -> int:
+    """Number of points in the collection (0 if it doesn't exist yet)."""
+    if not client.collection_exists(config.COLLECTION):
+        return 0
+    return client.count(collection_name=config.COLLECTION).count

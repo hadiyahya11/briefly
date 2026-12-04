@@ -766,3 +766,69 @@ def test_hybrid_search_naive_since_raises_before_embedding(mixed_index, mode):
                             dense=dense, sparse=sparse)
     assert dense.methods == []
     assert sparse.methods == []
+
+
+# --- reset_collection --------------------------------------------------------
+
+
+def test_reset_collection_removes_all_points(conn, client, fakes):
+    insert_many(conn, 3)
+    run_index(conn, client, fakes)
+
+    store.reset_collection(client)
+
+    assert qdrant_count(client) == 0
+
+
+def test_reset_collection_creates_collection_when_missing(client):
+    assert not client.collection_exists(config.COLLECTION)
+
+    store.reset_collection(client)
+
+    assert client.collection_exists(config.COLLECTION)
+    assert qdrant_count(client) == 0
+
+
+def test_reset_collection_keeps_vector_settings(conn, client, fakes):
+    insert_many(conn, 1)
+    run_index(conn, client, fakes)
+
+    store.reset_collection(client)
+
+    params = client.get_collection(config.COLLECTION).config.params
+    dense = params.vectors[store.DENSE_VECTOR]
+    assert (dense.size, dense.distance) == (config.DENSE_DIM, models.Distance.COSINE)
+    assert params.sparse_vectors[store.SPARSE_VECTOR].modifier == models.Modifier.IDF
+
+
+def test_reset_collection_then_reset_embedded_reindexes_everything(conn, client, fakes):
+    insert_many(conn, 3)
+    run_index(conn, client, fakes)
+
+    store.reset_collection(client)
+    with conn:
+        db.reset_embedded(conn)
+
+    assert run_index(conn, client, fakes) == 3
+    assert qdrant_count(client) == 3
+
+
+# --- count_points ------------------------------------------------------------
+
+
+def test_count_points_zero_when_collection_missing(client):
+    assert store.count_points(client) == 0
+    assert not client.collection_exists(config.COLLECTION)
+
+
+def test_count_points_zero_for_empty_collection(client):
+    store.ensure_collection(client)
+
+    assert store.count_points(client) == 0
+
+
+def test_count_points_matches_indexed_articles(conn, client, fakes):
+    insert_many(conn, 4)
+    run_index(conn, client, fakes)
+
+    assert store.count_points(client) == 4
