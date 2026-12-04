@@ -1,5 +1,6 @@
 """Tests for briefly.index.store: in-memory Qdrant and fake embedders (no model downloads)."""
 import hashlib
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -16,34 +17,69 @@ BASE_TIME = datetime(2026, 12, 1, 8, 30, tzinfo=timezone.utc)
 # --- fakes -------------------------------------------------------------------
 
 
-class FakeDense:
-    """Same interface as fastembed.TextEmbedding: .embed(texts) yields arrays of DENSE_DIM."""
+def dense_vec(**weights):
+    """A DENSE_DIM vector with the given components set, e.g. dense_vec(d0=1.0, d1=0.5)."""
+    vec = np.zeros(config.DENSE_DIM, dtype=np.float32)
+    for key, value in weights.items():
+        vec[int(key[1:])] = value
+    return vec
 
-    def __init__(self):
-        self.calls = 0
+
+class FakeDense:
+    """Same interface as fastembed.TextEmbedding: .embed(texts) / .query_embed(text).
+
+    Texts in ``overrides`` get that exact vector; any other text gets a
+    deterministic pseudo-random one. ``methods`` records which method was called.
+    """
+
+    def __init__(self, overrides=None):
+        self.calls = 0  # number of .embed() calls
+        self.methods = []
+        self.overrides = overrides or {}
+
+    def _vector(self, text):
+        if text in self.overrides:
+            return np.asarray(self.overrides[text], dtype=np.float32)
+        seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big")
+        return np.random.default_rng(seed).random(config.DENSE_DIM, dtype=np.float32) + 0.01
 
     def embed(self, texts):
         self.calls += 1
+        self.methods.append("embed")
         for text in texts:
-            seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big")
-            yield np.random.default_rng(seed).random(config.DENSE_DIM, dtype=np.float32) + 0.01
+            yield self._vector(text)
+
+    def query_embed(self, query):
+        self.methods.append("query_embed")
+        yield self._vector(query)
+
+
+def sparse_terms(text):
+    """Token-based fake BM25: each lowercase word hashes to an index with value 1.0."""
+    words = sorted(set(re.findall(r"\w+", text.lower())))
+    indices = sorted({int(hashlib.sha256(w.encode()).hexdigest()[:6], 16) for w in words})
+    return SimpleNamespace(
+        indices=np.array(indices, dtype=np.int64),
+        values=np.ones(len(indices), dtype=np.float32),
+    )
 
 
 class FakeSparse:
     """Same interface as fastembed.SparseTextEmbedding: yields objects with .indices/.values."""
 
     def __init__(self):
-        self.calls = 0
+        self.calls = 0  # number of .embed() calls
+        self.methods = []
 
     def embed(self, texts):
         self.calls += 1
+        self.methods.append("embed")
         for text in texts:
-            words = sorted({w.lower() for w in text.split()}) or ["empty"]
-            indices = sorted({int(hashlib.sha256(w.encode()).hexdigest()[:6], 16) for w in words})
-            yield SimpleNamespace(
-                indices=np.array(indices, dtype=np.int64),
-                values=np.ones(len(indices), dtype=np.float32),
-            )
+            yield sparse_terms(text)
+
+    def query_embed(self, query):
+        self.methods.append("query_embed")
+        yield sparse_terms(query)
 
 
 # --- fixtures and helpers ----------------------------------------------------
@@ -421,3 +457,312 @@ def test_index_pending_defaults_to_cached_models(conn, client, monkeypatch, clea
     assert store.index_pending(conn, client) == 2
     assert store.dense_model().calls == 1
     assert store.sparse_model().calls == 1
+
+
+# --- _build_filter -----------------------------------------------------------
+
+
+def test_build_filter_none_when_nothing_to_filter():
+    assert store._build_filter(None, None, ()) is None
+
+
+def test_build_filter_topic_condition():
+    flt = store._build_filter("ai", None, ())
+    assert flt.must_not is None
+    (cond,) = flt.must
+    assert cond.key == "topic"
+    assert cond.match == models.MatchValue(value="ai")
+
+
+def test_build_filter_since_uses_float_timestamp():
+    flt = store._build_filter(None, BASE_TIME, ())
+    (cond,) = flt.must
+    assert cond.key == "published_at"
+    assert isinstance(cond.range.gte, float)
+    assert cond.range.gte == BASE_TIME.timestamp()
+    assert cond.range.lt is None and cond.range.lte is None and cond.range.gt is None
+
+
+def test_build_filter_since_in_other_timezone_gives_same_timestamp():
+    paris = BASE_TIME.astimezone(timezone(timedelta(hours=1)))
+    (cond,) = store._build_filter(None, paris, ()).must
+    assert cond.range.gte == BASE_TIME.timestamp()
+
+
+def test_build_filter_naive_since_raises():
+    with pytest.raises(ValueError, match="naive"):
+        store._build_filter(None, BASE_TIME.replace(tzinfo=None), ())
+
+
+@pytest.mark.parametrize(
+    "exclude",
+    [[3, 5], (3, 5), (i for i in (3, 5))],
+    ids=["list", "tuple", "generator"],
+)
+def test_build_filter_exclude_ids_iterables(exclude):
+    flt = store._build_filter(None, None, exclude)
+    assert flt.must is None
+    (cond,) = flt.must_not
+    assert isinstance(cond, models.HasIdCondition)
+    assert list(cond.has_id) == [3, 5]
+
+
+@pytest.mark.parametrize(
+    "exclude", [[], (), (i for i in ())], ids=["list", "tuple", "generator"]
+)
+def test_build_filter_empty_exclude_gives_none(exclude):
+    assert store._build_filter(None, None, exclude) is None
+
+
+def test_build_filter_empty_generator_with_topic_has_no_must_not():
+    flt = store._build_filter("ai", None, (i for i in ()))
+    assert flt.must_not is None
+    assert len(flt.must) == 1
+
+
+def test_build_filter_combines_all_conditions():
+    flt = store._build_filter("science", BASE_TIME, [7])
+    assert [c.key for c in flt.must] == ["topic", "published_at"]
+    (cond,) = flt.must_not
+    assert list(cond.has_id) == [7]
+
+
+def test_build_filter_since_and_exclude_without_topic():
+    flt = store._build_filter(None, BASE_TIME, (1, 2))
+    assert [c.key for c in flt.must] == ["published_at"]
+    assert list(flt.must_not[0].has_id) == [1, 2]
+
+
+# --- hybrid_search -----------------------------------------------------------
+
+MODES = ["hybrid", "dense", "sparse"]
+QUERY = "election vote"
+
+
+def add_point(client, point_id, text, vector, topic="ai", source="Src", published_at=BASE_TIME):
+    """Upsert one point directly, with a chosen dense vector and the fake sparse terms of text."""
+    store.ensure_collection(client)
+    terms = sparse_terms(text)
+    client.upsert(
+        config.COLLECTION,
+        points=[
+            models.PointStruct(
+                id=point_id,
+                vector={
+                    store.DENSE_VECTOR: np.asarray(vector, dtype=np.float32).tolist(),
+                    store.SPARSE_VECTOR: models.SparseVector(
+                        indices=terms.indices.tolist(), values=terms.values.tolist()
+                    ),
+                },
+                payload={"topic": topic, "source": source, "published_at": published_at.timestamp()},
+            )
+        ],
+    )
+
+
+def search(client, query=QUERY, *, dense=None, sparse=None, **kwargs):
+    dense = dense or FakeDense({QUERY: dense_vec(d0=1.0)})
+    sparse = sparse or FakeSparse()
+    return store.hybrid_search(client, query, dense=dense, sparse=sparse, **kwargs)
+
+
+def ids_of(hits):
+    return [hit.id for hit in hits]
+
+
+@pytest.fixture
+def mixed_index(client):
+    """Four docs that all mention 'election' (so every mode can return them), varied filters."""
+    add_point(client, 1, "election results", dense_vec(d0=1.0), topic="ai",
+              published_at=BASE_TIME - timedelta(days=2))
+    add_point(client, 2, "election night", dense_vec(d0=1.0, d1=0.3), topic="ai",
+              published_at=BASE_TIME)
+    add_point(client, 3, "election science", dense_vec(d0=1.0, d1=0.6), topic="science",
+              published_at=BASE_TIME + timedelta(hours=1))
+    add_point(client, 4, "election polls", dense_vec(d0=1.0, d1=0.9), topic="science",
+              published_at=BASE_TIME - timedelta(days=5))
+    return client
+
+
+def test_hybrid_search_returns_search_hits_from_indexed_articles(conn, client):
+    ids = insert_many(conn, 3, title="Election vote count")
+    store.index_pending(conn, client, dense=FakeDense(), sparse=FakeSparse())
+    hits = search(client, limit=10)
+    assert sorted(ids_of(hits)) == sorted(ids)
+    stored = {
+        r["id"]: r for r in conn.execute("SELECT id, topic, source, published_at FROM articles")
+    }
+    for hit in hits:
+        assert isinstance(hit, store.SearchHit)
+        assert type(hit.id) is int
+        assert isinstance(hit.score, float)
+        assert hit.topic == stored[hit.id]["topic"]
+        assert hit.source == stored[hit.id]["source"]
+
+
+def test_hybrid_search_published_at_is_aware_utc_and_equals_stored(conn, client):
+    (article_id,) = insert_many(conn, 1, title="Election vote")
+    store.index_pending(conn, client, dense=FakeDense(), sparse=FakeSparse())
+    (hit,) = search(client)
+    assert hit.id == article_id
+    assert hit.published_at.tzinfo is not None
+    assert hit.published_at.utcoffset() == timedelta(0)
+    assert hit.published_at == BASE_TIME
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_respects_limit(mixed_index, mode):
+    assert len(search(mixed_index, mode=mode, limit=2)) == 2
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\n\t"])
+def test_hybrid_search_blank_query_returns_empty_without_embedding(client, query):
+    dense, sparse = FakeDense(), FakeSparse()
+    assert store.hybrid_search(client, query, dense=dense, sparse=sparse) == []
+    assert dense.methods == []
+    assert sparse.methods == []
+
+
+def test_hybrid_search_invalid_mode_raises_before_embedding(client):
+    dense, sparse = FakeDense(), FakeSparse()
+    with pytest.raises(ValueError, match="mode"):
+        store.hybrid_search(client, QUERY, mode="bm25", dense=dense, sparse=sparse)
+    assert dense.methods == []
+    assert sparse.methods == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_fresh_client_without_collection_returns_empty(client, mode):
+    assert not client.collection_exists(config.COLLECTION)
+    assert search(client, mode=mode) == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_topic_filter(mixed_index, mode):
+    hits = search(mixed_index, mode=mode, topic="science")
+    assert set(ids_of(hits)) == {3, 4}
+    assert {hit.topic for hit in hits} == {"science"}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_since_filter_is_inclusive(mixed_index, mode):
+    """Doc 2 is published exactly at ``since`` (gte), doc 3 after; docs 1 and 4 are older."""
+    hits = search(mixed_index, mode=mode, since=BASE_TIME)
+    assert set(ids_of(hits)) == {2, 3}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_exclude_ids(mixed_index, mode):
+    hits = search(mixed_index, mode=mode, exclude_ids=(i for i in [1, 3]))
+    assert set(ids_of(hits)) == {2, 4}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_combined_filters(mixed_index, mode):
+    hits = search(mixed_index, mode=mode, topic="science", since=BASE_TIME - timedelta(days=10),
+                  exclude_ids=[4])
+    assert ids_of(hits) == [3]
+
+
+def test_sparse_mode_only_returns_docs_sharing_a_term(client):
+    add_point(client, 1, "election vote tonight", dense_vec(d0=1.0))
+    add_point(client, 2, "football match report", dense_vec(d0=1.0))
+    add_point(client, 3, "early vote turnout", dense_vec(d1=1.0))
+    hits = search(client, mode="sparse")
+    assert set(ids_of(hits)) == {1, 3}
+
+
+def test_sparse_mode_ranks_doc_with_more_matching_terms_first(client):
+    add_point(client, 1, "vote counting", dense_vec(d0=1.0))
+    add_point(client, 2, "election vote counting", dense_vec(d0=1.0))
+    add_point(client, 3, "unrelated", dense_vec(d0=1.0))
+    assert ids_of(search(client, mode="sparse"))[0] == 2
+
+
+def test_dense_mode_ranks_by_vector_similarity(client):
+    add_point(client, 1, "x", dense_vec(d1=1.0))
+    add_point(client, 2, "y", dense_vec(d0=1.0, d1=0.5))
+    add_point(client, 3, "z", dense_vec(d0=1.0))
+    add_point(client, 4, "w", dense_vec(d0=1.0, d1=2.0))
+    hits = search(client, mode="dense")
+    assert ids_of(hits) == [3, 2, 4, 1]
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+
+
+def test_dense_mode_ignores_keywords(client):
+    """A doc with no query terms but the closest vector still comes first in dense mode."""
+    add_point(client, 1, "election vote", dense_vec(d1=1.0))
+    add_point(client, 2, "football", dense_vec(d0=1.0))
+    assert ids_of(search(client, mode="dense"))[0] == 2
+
+
+def test_hybrid_doc_first_in_both_lists_comes_first(client):
+    add_point(client, 1, "election vote", dense_vec(d0=1.0))              # 1st dense, 1st sparse
+    add_point(client, 2, "election", dense_vec(d0=1.0, d1=0.5))          # 2nd dense, 2nd sparse
+    add_point(client, 3, "football", dense_vec(d0=1.0, d1=1.0))          # 3rd dense, no sparse
+    add_point(client, 4, "vote", dense_vec(d0=0.2, d1=1.0))              # 4th dense, 2nd sparse
+    hits = search(client, mode="hybrid")
+    assert hits[0].id == 1
+    assert set(ids_of(hits)) == {1, 2, 3, 4}
+
+
+def test_hybrid_includes_doc_found_only_by_sparse(client, monkeypatch):
+    """With a small prefetch, doc 4 is out of the dense candidates but matches a keyword."""
+    monkeypatch.setattr(store, "PREFETCH_LIMIT", 2)
+    add_point(client, 1, "alpha", dense_vec(d0=1.0))
+    add_point(client, 2, "beta", dense_vec(d0=1.0, d1=0.2))
+    add_point(client, 3, "gamma", dense_vec(d0=1.0, d1=0.5))
+    add_point(client, 4, "election", dense_vec(d1=1.0))
+
+    dense_only = ids_of(search(client, mode="dense", limit=2))
+    assert 4 not in dense_only
+    hybrid = ids_of(search(client, mode="hybrid"))
+    assert 4 in hybrid
+    assert set(hybrid) == {1, 2, 4}
+
+
+@pytest.mark.parametrize(
+    "mode, dense_used, sparse_used",
+    [("hybrid", True, True), ("dense", True, False), ("sparse", False, True)],
+)
+def test_hybrid_search_uses_query_embed_not_embed(client, mode, dense_used, sparse_used):
+    add_point(client, 1, "election vote", dense_vec(d0=1.0))
+    dense, sparse = FakeDense({QUERY: dense_vec(d0=1.0)}), FakeSparse()
+    store.hybrid_search(client, QUERY, mode=mode, dense=dense, sparse=sparse)
+    assert dense.methods == (["query_embed"] if dense_used else [])
+    assert sparse.methods == (["query_embed"] if sparse_used else [])
+
+
+def test_hybrid_search_query_with_no_sparse_terms(client):
+    """Punctuation-only query: the sparse vector is empty; hybrid still returns dense hits."""
+    add_point(client, 1, "election vote", dense_vec(d0=1.0))
+    dense = FakeDense({"?!": dense_vec(d0=1.0)})
+    assert search(client, "?!", mode="sparse", dense=dense) == []
+    assert ids_of(search(client, "?!", mode="hybrid", dense=dense)) == [1]
+
+
+def test_hybrid_search_defaults_to_cached_models(client, monkeypatch, clear_model_caches):
+    class DenseModel(FakeDense):
+        def __init__(self, *args, **kwargs):
+            super().__init__({QUERY: dense_vec(d0=1.0)})
+
+    class SparseModel(FakeSparse):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    monkeypatch.setattr(store, "TextEmbedding", DenseModel)
+    monkeypatch.setattr(store, "SparseTextEmbedding", SparseModel)
+    add_point(client, 1, "election vote", dense_vec(d0=1.0))
+    assert ids_of(store.hybrid_search(client, QUERY)) == [1]
+    assert store.dense_model().methods == ["query_embed"]
+    assert store.sparse_model().methods == ["query_embed"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_naive_since_raises_before_embedding(mixed_index, mode):
+    dense, sparse = FakeDense({QUERY: dense_vec(d0=1.0)}), FakeSparse()
+    with pytest.raises(ValueError, match="naive"):
+        store.hybrid_search(mixed_index, QUERY, mode=mode, since=BASE_TIME.replace(tzinfo=None),
+                            dense=dense, sparse=sparse)
+    assert dense.methods == []
+    assert sparse.methods == []
