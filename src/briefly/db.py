@@ -24,6 +24,7 @@ Typical use:
     ...     insert_article(conn, url=..., topic="ai", ...)
 """
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -156,3 +157,43 @@ def count_articles(conn: sqlite3.Connection) -> dict[str, int]:
     """Article counts per topic, e.g. ``{"ai": 120, "science": 85}``. Handy for summaries."""
     rows = conn.execute("SELECT topic, COUNT(*) AS n FROM articles GROUP BY topic ORDER BY topic")
     return {row["topic"]: row["n"] for row in rows}
+
+
+def articles_to_embed(conn: sqlite3.Connection, limit: int | None = None) -> list[sqlite3.Row]:
+    """Articles not yet indexed in Qdrant (``embedded = 0``), oldest id first.
+
+    Returns only the columns indexing needs: id, title, text, summary, topic,
+    source, published_at. ``limit`` lets the indexer work in batches; the
+    ``idx_articles_embedded`` index keeps the lookup fast.
+    """
+    query = """
+        SELECT id, title, text, summary, topic, source, published_at
+        FROM articles WHERE embedded = 0 ORDER BY id
+    """
+    if limit is None:
+        return conn.execute(query).fetchall()
+    # LIMIT as a ? parameter, never formatted into the SQL string
+    return conn.execute(query + " LIMIT ?", (limit,)).fetchall()
+
+
+def mark_embedded(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
+    """Set ``embedded = 1`` for these article ids, once they're in Qdrant.
+
+    Like ``insert_article``, this doesn't commit: wrap the call in ``with conn:``.
+    """
+    # executemany runs the statement once per parameter tuple
+    conn.executemany("UPDATE articles SET embedded = 1 WHERE id = ?", ((i,) for i in ids))
+
+
+def articles_in_window(conn: sqlite3.Connection, topic: str, since: datetime) -> list[sqlite3.Row]:
+    """Articles of ``topic`` published at or after ``since``, oldest first.
+
+    ``since`` must be timezone-aware; it's converted with ``to_utc_iso``, and
+    since dates are stored as ISO-8601 UTC strings, string comparison in SQL
+    gives the right order. Used by clustering over the last
+    ``CLUSTER_WINDOW_HOURS``.
+    """
+    return conn.execute(
+        "SELECT * FROM articles WHERE topic = ? AND published_at >= ? ORDER BY published_at",
+        (topic, to_utc_iso(since)),
+    ).fetchall()

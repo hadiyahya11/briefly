@@ -14,6 +14,9 @@ DATA_DIR = PROJECT_ROOT / "data"
 DB_PATH = DATA_DIR / "briefly.sqlite"
 QDRANT_PATH = DATA_DIR / "qdrant_storage"
 
+MODELS_DIR = DATA_DIR / "models"  # FastEmbed model cache (the default temp folder gets cleared)
+EMBED_LEAD_CHARS = 500  # how much of an article's text is embedded with its title (the lead)
+
 # vector store
 COLLECTION = "articles"
 DENSE_MODEL = "BAAI/bge-small-en-v1.5"
