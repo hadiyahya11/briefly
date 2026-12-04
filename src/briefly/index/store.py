@@ -13,8 +13,11 @@ by resetting ``articles.embedded`` to 0 and running ``index_pending`` again.
 import functools
 import logging
 import sqlite3
-from datetime import datetime
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastembed import SparseTextEmbedding, TextEmbedding
 from qdrant_client import QdrantClient, models
@@ -26,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 DENSE_VECTOR = "dense"
 SPARSE_VECTOR = "text"
+PREFETCH_LIMIT = 50  # candidates per vector before fusion; must be well above the final limit
 
 
 def get_client(path: Path | str = config.QDRANT_PATH) -> QdrantClient:
@@ -135,3 +139,115 @@ def index_pending(
         total += len(rows)
         logger.info("indexed %d articles", total)
     return total
+
+SearchMode = Literal["hybrid", "dense", "sparse"]
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One search result. Load the full article from SQLite by ``id``."""
+
+    id: int
+    score: float  # for hybrid: an RRF score, only comparable within one query's results
+    topic: str
+    source: str
+    published_at: datetime  # timezone-aware UTC
+
+
+def _build_filter(
+    topic: str | None, since: datetime | None, exclude_ids: Iterable[int]
+) -> models.Filter | None:
+    """Qdrant filter for an optional topic, minimum publication time and excluded ids.
+
+    Returns None when there's nothing to filter on.
+    """
+    must = []
+    if topic is not None:
+        must.append(models.FieldCondition(key="topic", match=models.MatchValue(value=topic)))
+    if since is not None:
+        if since.tzinfo is None:  # .timestamp() would silently read it as local time
+            raise ValueError(f"naive datetime {since!r}: attach a timezone (e.g. timezone.utc)")
+        # payload published_at is a Unix timestamp, so the range compares numbers
+        must.append(models.FieldCondition(key="published_at", range=models.Range(gte=since.timestamp())))
+
+    exclude = list(exclude_ids)  # materialize: a generator would always look truthy
+    must_not = [models.HasIdCondition(has_id=exclude)] if exclude else []
+
+    if not must and not must_not:
+        return None
+    return models.Filter(must=must or None, must_not=must_not or None)
+
+
+def hybrid_search(
+    client: QdrantClient,
+    query: str,
+    *,
+    topic: str | None = None,
+    since: datetime | None = None,
+    exclude_ids: Iterable[int] = (),
+    limit: int = 10,
+    mode: SearchMode = "hybrid",
+    dense: TextEmbedding | None = None,
+    sparse: SparseTextEmbedding | None = None,
+) -> list[SearchHit]:
+    """Return the articles most relevant to ``query``, best first.
+
+    ``mode="hybrid"`` (default) runs a dense search (meaning) and a BM25 sparse
+    search (exact words), each over ``PREFETCH_LIMIT`` candidates, and fuses
+    the two rankings with Reciprocal Rank Fusion: each article scores
+    ``sum(1 / (k + rank))`` over the lists it appears in. Fusing *ranks*
+    avoids mixing cosine and BM25 scores, which are on different scales.
+    ``"dense"`` and ``"sparse"`` query a single vector, to compare the modes.
+
+    Filters apply to every candidate list: ``topic``, ``since`` (aware
+    datetime) and ``exclude_ids`` (e.g. the story's own articles).
+    """
+    if mode not in ("hybrid", "dense", "sparse"):
+        raise ValueError(f"unknown search mode {mode!r}: use 'hybrid', 'dense' or 'sparse'")
+    if not query.strip():
+        return []
+    ensure_collection(client)
+    query_filter = _build_filter(topic, since, exclude_ids)
+
+    # query_embed, not embed: bge adds its search-query prefix, and BM25 marks
+    # which terms are present (Qdrant applies the IDF weighting)
+    dense_query = sparse_query = None
+    if mode in ("hybrid", "dense"):
+        dense_query = next((dense or dense_model()).query_embed(query)).tolist()
+    if mode in ("hybrid", "sparse"):
+        sparse_emb = next((sparse or sparse_model()).query_embed(query))
+        sparse_query = models.SparseVector(
+            indices=sparse_emb.indices.tolist(), values=sparse_emb.values.tolist()
+        )
+
+    if mode == "hybrid":
+        response = client.query_points(
+            collection_name=config.COLLECTION,
+            prefetch=[
+                models.Prefetch(query=dense_query, using=DENSE_VECTOR, limit=PREFETCH_LIMIT, filter=query_filter),
+                models.Prefetch(query=sparse_query, using=SPARSE_VECTOR, limit=PREFETCH_LIMIT, filter=query_filter),
+            ],
+            query=models.FusionQuery(fusion=models.Fusion.RRF),
+            limit=limit,
+            with_payload=True,
+        )
+    else:
+        response = client.query_points(
+            collection_name=config.COLLECTION,
+            query=dense_query if mode == "dense" else sparse_query,
+            using=DENSE_VECTOR if mode == "dense" else SPARSE_VECTOR,
+            query_filter=query_filter,
+            limit=limit,
+            with_payload=True,
+        )
+
+    return [
+        SearchHit(
+            id=point.id,
+            score=point.score,
+            topic=point.payload["topic"],
+            source=point.payload["source"],
+            published_at=datetime.fromtimestamp(point.payload["published_at"], tz=timezone.utc),
+        )
+        for point in response.points
+    ]
