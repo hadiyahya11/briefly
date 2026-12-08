@@ -23,8 +23,10 @@ Typical use:
     >>> with conn:  # commits on success, rolls back on exception
     ...     insert_article(conn, url=..., topic="ai", ...)
 """
+import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,6 +51,35 @@ CREATE TABLE IF NOT EXISTS articles (
 CREATE INDEX IF NOT EXISTS idx_articles_topic_published ON articles (topic, published_at);
 CREATE INDEX IF NOT EXISTS idx_articles_content_hash ON articles (content_hash);
 CREATE INDEX IF NOT EXISTS idx_articles_embedded ON articles (embedded);
+
+-- Milestone 3: one digest per topic and run, its stories, and each story's articles.
+CREATE TABLE IF NOT EXISTS digests (
+    id          INTEGER PRIMARY KEY,
+    topic       TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL,            -- ISO-8601 UTC
+    model       TEXT    NOT NULL             -- LLM that wrote it (may be a fallback model)
+);
+CREATE INDEX IF NOT EXISTS idx_digests_topic_created ON digests (topic, created_at);
+
+CREATE TABLE IF NOT EXISTS digest_stories (
+    id                INTEGER PRIMARY KEY,   -- the bot maps Telegram messages to this id (M4)
+    digest_id         INTEGER NOT NULL REFERENCES digests (id) ON DELETE CASCADE,
+    rank              INTEGER NOT NULL,      -- 1 = top story
+    headline          TEXT    NOT NULL,
+    summary           TEXT    NOT NULL,
+    agreements_json   TEXT    NOT NULL DEFAULT '[]',  -- JSON list of strings
+    differences_json  TEXT    NOT NULL DEFAULT '[]',  -- JSON list of strings
+    UNIQUE (digest_id, rank)
+);
+
+-- Every article of the story's cluster (the chat answers from all of them);
+-- cited = 1 for those the LLM said it used (shown as the story's sources).
+CREATE TABLE IF NOT EXISTS digest_story_articles (
+    story_id    INTEGER NOT NULL REFERENCES digest_stories (id) ON DELETE CASCADE,
+    article_id  INTEGER NOT NULL REFERENCES articles (id) ON DELETE CASCADE,
+    cited       INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (story_id, article_id)
+);
 """
 
 
@@ -228,3 +259,132 @@ def count_embedded(conn: sqlite3.Connection) -> int:
     Compared with the Qdrant point count to detect the two stores drifting apart.
     """
     return conn.execute("SELECT COUNT(*) FROM articles WHERE embedded = 1").fetchone()[0]
+
+
+# --- digests (Milestone 3) -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StoredStory:
+    """One story of a saved digest, as read back from SQLite.
+
+    ``article_ids`` is the whole cluster (in cluster order); ``cited_ids`` the
+    subset the LLM based its summary on.
+    """
+
+    id: int
+    rank: int
+    headline: str
+    summary: str
+    agreements: tuple[str, ...]
+    differences: tuple[str, ...]
+    article_ids: tuple[int, ...]
+    cited_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class StoredDigest:
+    """A saved digest with its stories in rank order."""
+
+    id: int
+    topic: str
+    created_at: datetime
+    model: str
+    stories: tuple[StoredStory, ...]
+
+
+def insert_digest(conn: sqlite3.Connection, *, topic: str, created_at: datetime, model: str) -> int:
+    """Insert a digest header row and return its id. Doesn't commit.
+
+    Call it and the ``insert_digest_story`` calls inside one ``with conn:`` so
+    a digest is saved whole or not at all.
+    """
+    cursor = conn.execute(
+        "INSERT INTO digests (topic, created_at, model) VALUES (?, ?, ?)",
+        (topic, to_utc_iso(created_at), model),
+    )
+    return cursor.lastrowid
+
+
+def insert_digest_story(
+    conn: sqlite3.Connection,
+    *,
+    digest_id: int,
+    rank: int,
+    headline: str,
+    summary: str,
+    agreements: Sequence[str],
+    differences: Sequence[str],
+    article_ids: Sequence[int],
+    cited_ids: Iterable[int],
+) -> int:
+    """Insert one story and its article links; return the story id. Doesn't commit.
+
+    ``article_ids`` are all the cluster's articles; those also in ``cited_ids``
+    get ``cited = 1``. Agreements/differences are stored as JSON lists: they
+    are only ever read back whole, so separate tables would add joins for nothing.
+    """
+    cursor = conn.execute(
+        """
+        INSERT INTO digest_stories
+            (digest_id, rank, headline, summary, agreements_json, differences_json)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (digest_id, rank, headline, summary, json.dumps(list(agreements)), json.dumps(list(differences))),
+    )
+    story_id = cursor.lastrowid
+    cited = set(cited_ids)
+    conn.executemany(
+        "INSERT OR IGNORE INTO digest_story_articles (story_id, article_id, cited) VALUES (?, ?, ?)",
+        ((story_id, article_id, int(article_id in cited)) for article_id in dict.fromkeys(article_ids)),
+    )
+    return story_id
+
+
+def get_latest_digest(conn: sqlite3.Connection, topic: str) -> StoredDigest | None:
+    """The most recent digest of ``topic`` with its stories and article ids, or None.
+
+    "Most recent" is by ``created_at``, then by id (two digests in the same
+    second: the later insert wins).
+    """
+    head = conn.execute(
+        "SELECT * FROM digests WHERE topic = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        (topic,),
+    ).fetchone()
+    if head is None:
+        return None
+    story_rows = conn.execute(
+        "SELECT * FROM digest_stories WHERE digest_id = ? ORDER BY rank", (head["id"],)
+    ).fetchall()
+    links: dict[int, list[sqlite3.Row]] = {row["id"]: [] for row in story_rows}
+    for link in conn.execute(
+        """
+        SELECT dsa.story_id, dsa.article_id, dsa.cited
+        FROM digest_story_articles AS dsa
+        JOIN digest_stories AS ds ON ds.id = dsa.story_id
+        WHERE ds.digest_id = ?
+        ORDER BY dsa.rowid
+        """,
+        (head["id"],),
+    ):
+        links[link["story_id"]].append(link)
+    stories = tuple(
+        StoredStory(
+            id=row["id"],
+            rank=row["rank"],
+            headline=row["headline"],
+            summary=row["summary"],
+            agreements=tuple(json.loads(row["agreements_json"])),
+            differences=tuple(json.loads(row["differences_json"])),
+            article_ids=tuple(link["article_id"] for link in links[row["id"]]),
+            cited_ids=tuple(link["article_id"] for link in links[row["id"]] if link["cited"]),
+        )
+        for row in story_rows
+    )
+    return StoredDigest(
+        id=head["id"],
+        topic=head["topic"],
+        created_at=datetime.fromisoformat(head["created_at"]),
+        model=head["model"],
+        stories=stories,
+    )

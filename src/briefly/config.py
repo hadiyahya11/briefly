@@ -35,6 +35,33 @@ CLUSTER_DISTANCE_THRESHOLD = 0.20
 STORIES_PER_TOPIC = 5
 ARTICLE_RETENTION_DAYS = 10
 
+# LLM (Gemini). Model availability on the free tier changes often: on 2026-12-08
+# gemini-3.5-flash answered, the others returned 503 (high demand) at times, and
+# gemini-2.5-flash was 404 for new keys. Fallbacks are tried in order once the
+# primary model is still overloaded/rate-limited after its retries.
+GEMINI_MODEL = "gemini-3.5-flash"
+GEMINI_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-flash-latest")
+LLM_MAX_RETRIES = 4  # retries per model on 429/5xx (so up to 5 attempts each)
+# None = don't send the parameter, keep the model's default (1.0). Google's
+# guidance for Gemini 3.x is to leave temperature at its default: lower values
+# can cause looping or degraded output with these reasoning models.
+# Faithfulness comes from the prompt and the schema, not from temperature.
+LLM_TEMPERATURE: float | None = None
+# Summarising given articles needs little reasoning. With the model's default
+# thinking, one science digest took 183 s (2.4k thinking tokens for 0.8k of
+# output) on 2026-12-08. None = the model's default.
+LLM_THINKING_LEVEL: str | None = "low"
+LLM_TIMEOUT_SECONDS = 120  # per HTTP request; the SDK default is no timeout at all
+# Budget for one generate() call across all retries and fallback models, checked
+# before each attempt and each sleep (so the worst case is about this plus one
+# request timeout). Keeps a scheduled digest from hanging for many minutes.
+LLM_MAX_TOTAL_SECONDS = 300
+DIGEST_ARTICLE_CHARS = 3000  # per-article text budget in the digest prompt
+# Articles of one story sent to the LLM (one per source first, then the most
+# recent): bounds the prompt when a big story has many near-identical pieces.
+DIGEST_MAX_ARTICLES_PER_STORY = 6
+DIGEST_TIMEZONE = "Europe/Paris"  # when the daily digest is sent (used by the bot, M4)
+
 # secrets
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
