@@ -26,6 +26,12 @@ SPARSE_MODEL = "Qdrant/bm25"
 # pipeline tunables
 INGEST_EVERY_HOURS = 4
 CLUSTER_WINDOW_HOURS = 36
+# Cosine distance under which (average linkage) articles count as the same story.
+# Provisional, picked by eye on 2026-12-08 data (0.15-0.30 tried): at 0.20 every
+# multi-source cluster was one story; from 0.23 related-but-different stories merge.
+# It errs towards precision (a wrong merge corrupts a summary, a missed one only
+# drops a source). M3's labelled-pairs eval will replace it.
+CLUSTER_DISTANCE_THRESHOLD = 0.20
 STORIES_PER_TOPIC = 5
 ARTICLE_RETENTION_DAYS = 10
 
