@@ -1,3 +1,5 @@
+import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -384,3 +386,206 @@ def test_count_embedded_is_zero_after_reset(conn):
     db.reset_embedded(conn)
 
     assert db.count_embedded(conn) == 0
+
+
+# --- digests (Milestone 3) -------------------------------------------------------
+
+
+def add_articles(conn, n):
+    """Insert ``n`` articles and return their ids."""
+    for i in range(n):
+        insert(conn, url=f"https://example.com/{i}", content_hash=f"hash-{i}")
+    conn.commit()
+    return [row["id"] for row in conn.execute("SELECT id FROM articles ORDER BY id")]
+
+
+def new_digest(conn, topic="ai", created_at=PUBLISHED, model="gemini-test"):
+    return db.insert_digest(conn, topic=topic, created_at=created_at, model=model)
+
+
+def new_story(conn, digest_id, rank=1, article_ids=(), cited_ids=(), **overrides):
+    fields = dict(
+        digest_id=digest_id, rank=rank, headline=f"H{rank}", summary=f"S{rank}",
+        agreements=[], differences=[], article_ids=list(article_ids), cited_ids=list(cited_ids),
+    )
+    fields.update(overrides)
+    return db.insert_digest_story(conn, **fields)
+
+
+@pytest.mark.parametrize("table", ["digests", "digest_stories", "digest_story_articles"])
+def test_init_db_creates_digest_tables(conn, table):
+    row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+
+    assert row is not None
+
+
+def test_insert_digest_returns_id_and_stores_utc(conn):
+    paris = timezone(timedelta(hours=1))
+
+    digest_id = new_digest(conn, created_at=datetime(2026, 12, 8, 8, 0, tzinfo=paris))
+
+    row = conn.execute("SELECT * FROM digests WHERE id = ?", (digest_id,)).fetchone()
+    assert (row["topic"], row["created_at"], row["model"]) == ("ai", "2026-12-08T07:00:00+00:00", "gemini-test")
+
+
+def test_insert_digest_rejects_naive_datetime(conn):
+    with pytest.raises(ValueError, match="naive"):
+        new_digest(conn, created_at=datetime(2026, 12, 8))
+
+
+def test_insert_digest_does_not_commit(tmp_path):
+    path = tmp_path / "test.sqlite"
+    writer = db.connect(path)
+    db.init_db(writer)
+    reader = db.connect(path)
+    try:
+        new_digest(writer)
+
+        assert reader.execute("SELECT COUNT(*) FROM digests").fetchone()[0] == 0
+    finally:
+        writer.close()
+        reader.close()
+
+
+def test_insert_digest_story_links_articles_with_cited_flag(conn):
+    a, b, c = add_articles(conn, 3)
+    story_id = new_story(conn, new_digest(conn), article_ids=[c, a, b], cited_ids=[a])
+
+    links = conn.execute(
+        "SELECT article_id, cited FROM digest_story_articles WHERE story_id = ? ORDER BY rowid", (story_id,)
+    ).fetchall()
+
+    assert [tuple(r) for r in links] == [(c, 0), (a, 1), (b, 0)]
+
+
+def test_insert_digest_story_stores_bullets_as_json(conn):
+    story_id = new_story(conn, new_digest(conn), agreements=("one", "two"), differences=["é ünïcode"])
+
+    row = conn.execute("SELECT * FROM digest_stories WHERE id = ?", (story_id,)).fetchone()
+
+    assert json.loads(row["agreements_json"]) == ["one", "two"]
+    assert json.loads(row["differences_json"]) == ["é ünïcode"]
+
+
+def test_insert_digest_story_ignores_duplicate_article_ids(conn):
+    a, b = add_articles(conn, 2)
+    story_id = new_story(conn, new_digest(conn), article_ids=[a, b, a], cited_ids=[a])
+
+    count = conn.execute("SELECT COUNT(*) FROM digest_story_articles WHERE story_id = ?", (story_id,)).fetchone()[0]
+
+    assert count == 2
+
+
+def test_insert_digest_story_cited_id_outside_cluster_is_not_linked(conn):
+    a, b = add_articles(conn, 2)
+    story_id = new_story(conn, new_digest(conn), article_ids=[a], cited_ids=[a, b])
+
+    linked = [r[0] for r in conn.execute("SELECT article_id FROM digest_story_articles WHERE story_id = ?", (story_id,))]
+
+    assert linked == [a]
+
+
+def test_insert_digest_story_accepts_generator_of_cited_ids(conn):
+    a, b = add_articles(conn, 2)
+    story_id = new_story(conn, new_digest(conn), article_ids=[a, b], cited_ids=(i for i in [b]))
+
+    cited = [r[0] for r in conn.execute(
+        "SELECT article_id FROM digest_story_articles WHERE story_id = ? AND cited = 1", (story_id,)
+    )]
+
+    assert cited == [b]
+
+
+def test_insert_digest_story_duplicate_rank_rejected(conn):
+    digest_id = new_digest(conn)
+    new_story(conn, digest_id, rank=1)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        new_story(conn, digest_id, rank=1)
+
+
+def test_insert_digest_story_unknown_digest_rejected(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        new_story(conn, 12345)
+
+
+def test_insert_digest_story_unknown_article_rejected(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        new_story(conn, new_digest(conn), article_ids=[9999])
+
+
+def test_deleting_digest_cascades_to_stories_and_links(conn):
+    (a,) = add_articles(conn, 1)
+    digest_id = new_digest(conn)
+    new_story(conn, digest_id, article_ids=[a], cited_ids=[a])
+
+    conn.execute("DELETE FROM digests WHERE id = ?", (digest_id,))
+
+    assert conn.execute("SELECT COUNT(*) FROM digest_stories").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM digest_story_articles").fetchone()[0] == 0
+
+
+def test_deleting_article_removes_its_story_links(conn):
+    a, b = add_articles(conn, 2)
+    new_story(conn, new_digest(conn), article_ids=[a, b], cited_ids=[a, b])
+
+    conn.execute("DELETE FROM articles WHERE id = ?", (a,))
+
+    assert [r[0] for r in conn.execute("SELECT article_id FROM digest_story_articles")] == [b]
+
+
+def test_get_latest_digest_none_when_empty(conn):
+    assert db.get_latest_digest(conn, "ai") is None
+
+
+def test_get_latest_digest_reads_back_header_and_stories(conn):
+    a, b, c = add_articles(conn, 3)
+    digest_id = new_digest(conn)
+    new_story(conn, digest_id, rank=2, article_ids=[c], cited_ids=[c])
+    new_story(conn, digest_id, rank=1, article_ids=[b, a], cited_ids=[a], agreements=["x"])
+
+    stored = db.get_latest_digest(conn, "ai")
+
+    assert isinstance(stored, db.StoredDigest)
+    assert (stored.id, stored.topic, stored.model) == (digest_id, "ai", "gemini-test")
+    assert stored.created_at == PUBLISHED
+    assert stored.created_at.tzinfo is not None
+    assert [s.rank for s in stored.stories] == [1, 2]  # rank order, not insert order
+    first = stored.stories[0]
+    assert isinstance(first, db.StoredStory)
+    assert (first.headline, first.summary, first.agreements, first.differences) == ("H1", "S1", ("x",), ())
+    assert first.article_ids == (b, a)
+    assert first.cited_ids == (a,)
+
+
+def test_get_latest_digest_story_without_articles_has_empty_tuples(conn):
+    new_story(conn, new_digest(conn))
+
+    (story,) = db.get_latest_digest(conn, "ai").stories
+
+    assert story.article_ids == ()
+    assert story.cited_ids == ()
+
+
+def test_get_latest_digest_without_stories(conn):
+    new_digest(conn)
+
+    assert db.get_latest_digest(conn, "ai").stories == ()
+
+
+def test_get_latest_digest_picks_newest_created_at_not_newest_id(conn):
+    newer = new_digest(conn, created_at=PUBLISHED + timedelta(hours=1), model="newer")
+    new_digest(conn, created_at=PUBLISHED, model="older")
+
+    assert db.get_latest_digest(conn, "ai").id == newer
+
+
+def test_get_latest_digest_only_reads_that_digests_stories(conn):
+    old = new_digest(conn, created_at=PUBLISHED - timedelta(days=1))
+    new_story(conn, old, headline="old story")
+    new = new_digest(conn)
+    new_story(conn, new, headline="new story")
+
+    stories = db.get_latest_digest(conn, "ai").stories
+
+    assert [s.headline for s in stories] == ["new story"]
