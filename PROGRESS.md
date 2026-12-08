@@ -8,7 +8,7 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 |---|---|---|
 | 0 | Rename and clean up (package, deps, env, CLAUDE.md) | Done |
 | 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | Done (2026-12-01) |
-| 2 | Index and clustering | In progress (steps 1–5 done: CI, index, hybrid search, CLI) |
+| 2 | Index and clustering | Done 2026-12-08 |
 | 3 | Digest (Gemini) | Not started |
 | 4 | Telegram bot | Not started |
 | 5 | Polish and deploy | Not started |
@@ -92,8 +92,18 @@ Target: demo-ready around 2026-12-15.
 - README: pitch, diagram, GIF, eval table, badge;
 - an end-to-end test with `FakeLLM`.
 
+### M2: clustering (2026-12-08, agent-implemented)
+- **`src/briefly/cluster/`:**
+  - agglomerative clustering (cosine distance, average linkage, `CLUSTER_DISTANCE_THRESHOLD = 0.20`) over the stored dense vectors of the 36 h window;
+  - ranking by distinct sources → size → recency;
+  - the `python -m briefly.cluster [--topic] [--threshold] [--stats]` CLI.
+- **Threshold sweep, 0.15–0.30:** wrong merges start at 0.23. The value is provisional until the M3 eval.
+- **Real window:** ai has 5 multi-source clusters, science 1 (NASA Roman telescope: Guardian + BBC + Phys.org), sports 7.
+- 435 tests passing.
+- Study docs: `docs/milestones/M1-ingestion.md`, `M2-index-and-clustering.md`.
+
 ## Next steps
-M2 step 6, clustering (by the agents).
+M3: LLM client (Gemini, structured output), digest, clustering eval. **Needs the user's `GEMINI_API_KEY` in `.env`.**
 
 ## Design decisions
 - **SQLite and Qdrant together:** SQLite is the source of truth (articles, clusters, digests, message map, chat history). Qdrant is a search index that can be rebuilt from it, linked by the article `id`.
