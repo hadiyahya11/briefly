@@ -6,7 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Briefly** is a Telegram bot that sends a daily recap of news on chosen topics (AI/tech, Science, Sports) and lets the user reply to any story to discuss it with an LLM. What sets it apart is cross-source story clustering: articles about the same story from several outlets are grouped, summarized once, and annotated with where the sources agree or differ. It's a portfolio project and was previously a different idea ("StratAgent"); the folder is still named `strat-agent`.
 
-The user writes most of the code themselves. Guide with steps, documentation links and reviews; write code only when asked. After a step is implemented and reviewed, use the `test-writer` subagent (`.claude/agents/test-writer.md`) to add tests if needed; it never edits `src/`. The original plan is in `~/.claude/plans/hashed-crafting-orbit.md`; the current roadmap and timeline (M2 to M5) are in `PROGRESS.md`. Every milestone ends with a mock interview check about it, recorded in `docs/interview-prep.md`.
+**Workflow (since 2026-12-08, fast track to a deployed demo):** subagents implement the code, and the user learns from the result.
+1. The main assistant writes a task brief for each step.
+2. The `implementer` agent builds it.
+3. The `code-reviewer` agent reviews it (read-only; at most 2 fix rounds).
+4. The `test-writer` agent adds tests (it never edits `src/`).
+5. The main assistant runs the suite plus a real smoke check, then commits and pushes (one commit per step).
+
+The agents live in `.claude/agents/`. After each milestone, the main assistant writes `docs/milestones/M<n>-<name>.md`: purpose, implementation, decisions, concept links and a quiz with answers in `<details>`, all linked from `docs/interview-prep.md`. There is one final mock interview at the end. The roadmap and timeline are in `PROGRESS.md`.
 
 ## Commands
 
