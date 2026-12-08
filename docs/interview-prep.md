@@ -1,6 +1,13 @@
 # Interview prep: Briefly
 
-Study sheet for talking about Briefly in interviews. Every milestone ends with a mock interview: the questions, the key talking points and your best answers are recorded here.
+Study sheet for talking about Briefly in interviews. Each milestone has its own study doc in `docs/milestones/`: purpose, implementation, decisions and trade-offs, concept links and a quiz with model answers. The whole project gets one mock interview at the end.
+
+**Milestone docs:**
+- [M1: Ingestion](milestones/M1-ingestion.md)
+- [M2: Index and clustering](milestones/M2-index-and-clustering.md)
+- M3: Digest and LLM layer (coming)
+- M4: Telegram bot and RAG chat (coming)
+- M5: Deploy (coming)
 
 **How to use it:** read the talking points, then answer each question out loud *without looking*, in about 1 minute. A good answer covers **what** you did, **why** (the trade-off you made) and **what you'd improve**.
 
@@ -49,14 +56,5 @@ Briefly is a Telegram bot that sends a daily news recap on AI, science and sport
 
 ---
 
-## M2: Index and clustering
-*(to be filled in at the end of M2)*
-
-## M3: Digest
-*(to be filled in at the end of M3)*
-
-## M4: Telegram bot and RAG chat
-*(to be filled in at the end of M4)*
-
-## M5: Whole-project mock interview
-*(to be filled in at the end of M5)*
+## Final mock interview (after M5)
+*(to be run and recorded at the end of the project)*
