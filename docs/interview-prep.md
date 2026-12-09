@@ -5,7 +5,7 @@ Study sheet for talking about Briefly in interviews. Each milestone has its own 
 **Milestone docs:**
 - [M1: Ingestion](milestones/M1-ingestion.md)
 - [M2: Index and clustering](milestones/M2-index-and-clustering.md)
-- M3: Digest and LLM layer (coming)
+- [M3: Digest, LLM layer and clustering eval](milestones/M3-digest-and-llm.md)
 - M4: Telegram bot and RAG chat (coming)
 - M5: Deploy (coming)
 
