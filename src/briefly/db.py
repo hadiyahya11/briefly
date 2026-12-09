@@ -222,10 +222,13 @@ def articles_in_window(conn: sqlite3.Connection, topic: str, since: datetime) ->
     ``since`` must be timezone-aware; it's converted with ``to_utc_iso``, and
     since dates are stored as ISO-8601 UTC strings, string comparison in SQL
     gives the right order. Used by clustering over the last
-    ``CLUSTER_WINDOW_HOURS``.
+    ``CLUSTER_WINDOW_HOURS``. ``id`` breaks ties between articles published
+    at the same second, so the row order (and with it agglomerative
+    clustering, whose merges depend on input order on equal distances) is
+    deterministic.
     """
     return conn.execute(
-        "SELECT * FROM articles WHERE topic = ? AND published_at >= ? ORDER BY published_at",
+        "SELECT * FROM articles WHERE topic = ? AND published_at >= ? ORDER BY published_at, id",
         (topic, to_utc_iso(since)),
     ).fetchall()
 
