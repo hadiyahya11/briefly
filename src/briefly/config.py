@@ -27,11 +27,12 @@ SPARSE_MODEL = "Qdrant/bm25"
 INGEST_EVERY_HOURS = 4
 CLUSTER_WINDOW_HOURS = 36
 # Cosine distance under which (average linkage) articles count as the same story.
-# Provisional, picked by eye on 2026-12-08 data (0.15-0.30 tried): at 0.20 every
-# multi-source cluster was one story; from 0.23 related-but-different stories merge.
-# It errs towards precision (a wrong merge corrupts a summary, a missed one only
-# drops a source). M3's labelled-pairs eval will replace it.
-CLUSTER_DISTANCE_THRESHOLD = 0.20
+# Chosen by the M3 eval (python -m briefly.eval report, 2026-12-09): 120 stratified
+# pairs labelled by Gemini, 20 checked by hand (85% agreement). 0.19 maximises
+# F0.5 (P 0.92, R 0.65); F1 peaks at 0.23, and precision collapses above ~0.24.
+# F0.5 because a wrong merge corrupts a summary while a missed one only drops a
+# source. One day of data and 34 positive pairs: re-run the eval as data grows.
+CLUSTER_DISTANCE_THRESHOLD = 0.19
 STORIES_PER_TOPIC = 5
 ARTICLE_RETENTION_DAYS = 10
 
