@@ -9,6 +9,8 @@ The same models validate the answer on our side (``model_validate_json``),
 so a malformed response fails loudly in ``llm.client`` instead of later in the
 digest code.
 """
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -52,3 +54,20 @@ class TopicDigest(BaseModel):
     stories: list[StorySummary] = Field(
         description="One summary per <story> block, in the same order as the blocks."
     )
+
+
+class PairJudgement(BaseModel):
+    """The LLM's verdict on one article pair of the clustering evaluation."""
+
+    pair_id: int = Field(description="Must equal the id attribute of the <pair> block this entry answers.")
+    same_story: bool = Field(
+        description="True only if both articles report the same specific event or announcement."
+    )
+    confidence: Literal["low", "medium", "high"] = Field(description="How sure the verdict is.")
+    reason: str = Field(description="At most 20 words: the event(s) the articles report.")
+
+
+class PairLabels(BaseModel):
+    """One labelling batch: one judgement per <pair> block."""
+
+    labels: list[PairJudgement] = Field(description="One entry per <pair> block, in the same order.")

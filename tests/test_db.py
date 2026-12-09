@@ -589,3 +589,17 @@ def test_get_latest_digest_only_reads_that_digests_stories(conn):
     stories = db.get_latest_digest(conn, "ai").stories
 
     assert [s.headline for s in stories] == ["new story"]
+
+
+def test_articles_in_window_ties_on_published_at_ordered_by_id(conn):
+    """Equal published_at: id breaks the tie, so clustering input order is deterministic."""
+    for i in range(4):
+        insert(conn, url=f"https://e.com/tie{i}", content_hash=f"tie{i}", published_at=SINCE + timedelta(hours=1))
+    insert(conn, url="https://e.com/early", content_hash="early", published_at=SINCE)
+
+    rows = db.articles_in_window(conn, "ai", SINCE)
+
+    assert rows[0]["url"] == "https://e.com/early"
+    tied = [row["id"] for row in rows[1:]]
+    assert tied == sorted(tied)
+    assert len(tied) == 4

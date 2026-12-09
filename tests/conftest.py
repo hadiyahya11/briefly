@@ -36,3 +36,13 @@ def make_mock_client():
 @pytest.fixture
 def article_html() -> bytes:
     return (FIXTURES / "article.html").read_bytes()
+
+
+@pytest.fixture
+def qdrant():
+    """An in-memory Qdrant client (never data/qdrant_storage), closed after the test."""
+    from briefly.index import store
+
+    client = store.get_client(":memory:")
+    yield client
+    client.close()

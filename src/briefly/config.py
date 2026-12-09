@@ -62,6 +62,22 @@ DIGEST_ARTICLE_CHARS = 3000  # per-article text budget in the digest prompt
 DIGEST_MAX_ARTICLES_PER_STORY = 6
 DIGEST_TIMEZONE = "Europe/Paris"  # when the daily digest is sent (used by the bot, M4)
 
+# clustering evaluation (python -m briefly.eval): LLM-labelled article pairs
+EVAL_DIR = DATA_DIR / "eval"
+EVAL_LABELS_FILE = EVAL_DIR / "labels.jsonl"
+# Pair buckets by cosine distance: close < 0.18 <= borderline <= 0.30 < far.
+EVAL_BUCKET_EDGES = (0.18, 0.30)
+# Pairs sampled per bucket, in total over all topics (split evenly between
+# topics, capped by what each window has). Weighted towards borderline: that's
+# where the threshold decision lives; far pairs are a sanity check.
+EVAL_PAIRS_PER_BUCKET = {"close": 25, "borderline": 70, "far": 25}
+EVAL_SEED = 42
+EVAL_BATCH_SIZE = 30  # pairs per labelling call (~120 pairs -> 4 calls)
+EVAL_LEAD_CHARS = 600  # article text per side of a pair in the labelling prompt
+EVAL_REVIEW_LEAD_CHARS = 300  # article text shown per side in the interactive review
+EVAL_REVIEW_PAIRS = 20  # pairs the user labels by hand (in total, across sessions)
+EVAL_THRESHOLDS = (0.10, 0.35, 0.01)  # sweep: start, stop (inclusive), step
+
 # secrets
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
