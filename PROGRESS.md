@@ -9,7 +9,7 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | 0 | Rename and clean up (package, deps, env, CLAUDE.md) | Done |
 | 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | Done (2026-12-01) |
 | 2 | Index and clustering | Done 2026-12-08 |
-| 3 | Digest (Gemini) | Not started |
+| 3 | Digest (Gemini) | Done 2026-12-09 |
 | 4 | Telegram bot | Not started |
 | 5 | Polish and deploy | Not started |
 
@@ -102,8 +102,23 @@ Target: demo-ready around 2026-12-15.
 - 435 tests passing.
 - Study docs: `docs/milestones/M1-ingestion.md`, `M2-index-and-clustering.md`.
 
+### M3: digest, LLM layer and eval (2026-12-08/09, agent-implemented)
+- **`llm/`:**
+  - `GeminiClient` (`gemini-3.5-flash` + fallbacks) with Pydantic structured output, backoff with jitter on 408/429/5xx, a 300 s deadline, one parse retry, thinking level low (183 s → 13 s), temperature left at the default;
+  - `FakeLLM` for tests;
+  - prompts with `<story>`/`<article>` blocks, tag defusing, 3k characters per article and at most 6 articles per story.
+- **`digest/`:**
+  - one call per topic;
+  - answers matched to clusters by `story_n`, cross-checked against cited ids;
+  - cited ids validated;
+  - saved atomically to `digests` / `digest_stories` / `digest_story_articles` (the full cluster plus a `cited` flag);
+  - `python -m briefly.digest`.
+- **`eval/`:** 120 stratified pairs labelled by Gemini (4 calls), 20 checked by hand (85% agreement), full-window re-clustering sweep. **The threshold is now 0.19** (best F0.5: P 0.917, R 0.647; precision collapses above about 0.24).
+- 916 tests passing.
+- Study doc: `docs/milestones/M3-digest-and-llm.md`.
+
 ## Next steps
-M3: LLM client (Gemini, structured output), digest, clustering eval. **Needs the user's `GEMINI_API_KEY` in `.env`.**
+**M4: Telegram bot and RAG chat** (not started; waiting for the user's go). Needs a BotFather token and the user's chat ID in `.env`.
 
 ## Design decisions
 - **SQLite and Qdrant together:** SQLite is the source of truth (articles, clusters, digests, message map, chat history). Qdrant is a search index that can be rebuilt from it, linked by the article `id`.
