@@ -21,6 +21,14 @@ from briefly import config
 from briefly.db import StoredStory
 
 REPLY_HINT = "Reply to this message to ask about this story."
+# provenance label above a chat answer, keyed by ChatAnswer.source
+SOURCE_LABELS = {
+    "articles": "📰 From the articles",
+    "general": "ℹ️ General knowledge, not from the articles",
+    "mixed": "📰 + ℹ️ From the articles plus general knowledge",
+}
+# placeholder until web search exists (M5 step 4 replaces it)
+WEB_SEARCH_NOTE = "🌐 A web search could tell more: not enabled yet."
 ELLIPSIS = "…"
 
 
@@ -139,22 +147,36 @@ def format_chat_answer(
     answer: str,
     cited_articles: Sequence[sqlite3.Row],
     *,
+    source: str | None = None,
+    needs_web_search: bool = False,
     max_chars: int = config.CHAT_MAX_ANSWER_CHARS,
 ) -> str:
-    """A chat answer as Telegram HTML: the escaped answer (paragraphs kept), then a "Sources:" line.
+    """A chat answer as Telegram HTML: a provenance label, the escaped answer, a "Sources:" line.
+
+    ``source`` ("articles" / "general" / "mixed", from ``ChatReply``) adds
+    a bold label line on top, so the user knows what to trust before reading;
+    ``None`` or an unknown value adds none (callers that don't track
+    provenance). ``needs_web_search`` adds ``WEB_SEARCH_NOTE`` in italics at
+    the end. The label is presentation only: the stored chat history keeps
+    the bare answer, so labels never pile up in later prompts.
 
     The answer is plain text from the LLM, so it's escaped like everything
     else and capped at ``max_chars`` (before escaping). Blank-line paragraphs
     are kept and runs of blank lines collapsed, so ``split_message`` has
-    clean places to cut if the text plus links ever passes Telegram's limit.
-    Sources are one link per outlet in citation order; no line when nothing
-    linkable was cited (e.g. "the articles don't say").
+    clean places to cut if the text plus label and links ever passes
+    Telegram's limit. Sources are one link per outlet in citation order; no
+    line when nothing linkable was cited (e.g. "the articles don't say").
     """
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", truncate(answer, max_chars)) if p.strip()]
     blocks = [_esc(p) for p in paragraphs]
+    label = SOURCE_LABELS.get(source)
+    if label:
+        blocks.insert(0, f"<b>{_esc(label)}</b>")
     links = outlet_links(cited_articles)
     if links:
         blocks.append("<i>Sources:</i> " + " · ".join(links))
+    if needs_web_search:
+        blocks.append(f"<i>{_esc(WEB_SEARCH_NOTE)}</i>")
     return "\n\n".join(blocks)
 
 

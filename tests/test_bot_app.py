@@ -21,6 +21,7 @@ from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler,
 from briefly import config, db
 from briefly.bot import app, pipeline
 from briefly.bot.app import STATE_KEY, BotState
+from briefly.bot.format import SOURCE_LABELS, WEB_SEARCH_NOTE
 from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
 from briefly.chat import answer as chat_answer
 from briefly.digest.digest import fake_digest_llm
@@ -127,8 +128,17 @@ def map_story(state, seed_conn, message_id=77, chat_id=CHAT):
     return story_id
 
 
-def chat_reply(answer="The answer.", cited=(), used_background=False):
-    return ChatAnswer(answer=answer, cited_ids=list(cited), used_background=used_background)
+def chat_reply(answer="The answer.", cited=(), used_background=False, *, source="articles",
+               needs_web_search=False, search_query=""):
+    return ChatAnswer(
+        answer=answer, cited_ids=list(cited), used_background=used_background,
+        source=source, needs_web_search=needs_web_search, search_query=search_query,
+    )
+
+
+def labelled(html_answer):
+    """A chat answer as sent: the "from the articles" label (chat_reply's source) above it."""
+    return f"<b>{SOURCE_LABELS['articles']}</b>\n\n{html_answer}"
 
 
 # --- addressed_command ------------------------------------------------------------------
@@ -399,7 +409,7 @@ def test_reply_to_story_message_triggers_the_chat(state, seed_conn, no_search):
     run(app.text_message(make_update(bot, "why?", reply_to=77), make_context(bot, state)))
 
     assert state.chat_llm.call_count == 1
-    assert bot.texts() == ["It matters because."]
+    assert bot.texts() == [labelled("It matters because.")]
     assert pipeline.lookup_story(state.db_path, CHAT, bot.message_ids(CHAT)[-1]).story.id == story_id
 
 
@@ -956,7 +966,7 @@ def test_chat_answer_sent_as_html_reply_to_the_question(state, seed_conn, no_sea
 
     ((chat_id, text, kwargs),) = bot.sent
     assert chat_id == CHAT
-    assert text == "A &lt;b&gt; &amp; answer."
+    assert text == labelled("A &lt;b&gt; &amp; answer.")
     assert kwargs["parse_mode"] == ParseMode.HTML
     assert kwargs["link_preview_options"].is_disabled
     assert kwargs["reply_parameters"].message_id == 501  # the question's message id
@@ -1015,7 +1025,7 @@ def test_chat_typing_failure_does_not_break_the_answer(state, seed_conn, no_sear
 
     ask(bot, state)
 
-    assert bot.texts() == ["Still here."]
+    assert bot.texts() == [labelled("Still here.")]
 
 
 def test_chat_follow_up_reply_to_the_answer_uses_the_history(state, seed_conn, no_search, clock):
@@ -1031,7 +1041,7 @@ def test_chat_follow_up_reply_to_the_answer_uses_the_history(state, seed_conn, n
     second_prompt = state.chat_llm.calls[1].prompt
     assert '<turn role="user">Who built it?</turn>\n<turn role="assistant">NASA built it.</turn>' in second_prompt
     assert second_prompt.endswith("<question>And the cost?</question>\n")
-    assert bot.texts() == ["NASA built it.", "It cost $10bn."]
+    assert bot.texts() == [labelled("NASA built it."), labelled("It cost $10bn.")]
     assert [t[0] for t in chat_turns(seed_conn, story_id)] == ["user", "assistant", "user", "assistant"]
 
 
@@ -1080,7 +1090,7 @@ def test_chat_second_question_within_cooldown_is_refused(state, seed_conn, no_se
 
     ask(bot, state, update_id=2)
 
-    assert bot.texts() == ["First.", f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in 7 s."]
+    assert bot.texts() == [labelled("First."), f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in 7 s."]
     assert state.chat_llm.call_count == 1
 
 
@@ -1095,7 +1105,7 @@ def test_chat_refused_question_does_not_restart_the_cooldown(state, seed_conn, n
 
     ask(bot, state, update_id=3)
 
-    assert bot.texts()[-1] == "Third."
+    assert bot.texts()[-1] == labelled("Third.")
 
 
 def test_chat_cooldown_is_per_chat(state, seed_conn, no_search):
@@ -1108,7 +1118,7 @@ def test_chat_cooldown_is_per_chat(state, seed_conn, no_search):
 
     run(app.text_message(make_update(bot, "q", chat_id=43, reply_to=77, update_id=2), make_context(bot, state)))
 
-    assert bot.texts(43) == ["B."]
+    assert bot.texts(43) == [labelled("B.")]
 
 
 @pytest.mark.parametrize(
@@ -1162,7 +1172,7 @@ def test_chat_lock_serialises_questions_of_one_chat(state, seed_conn, no_search,
     calls_while_first_runs = run(scenario())
 
     assert calls_while_first_runs == 1
-    assert bot.texts() == ["First answer.", "Second answer."]
+    assert bot.texts() == [labelled("First answer."), labelled("Second answer.")]
     assert '<turn role="assistant">First answer.</turn>' in state.chat_llm.calls[1].prompt
 
 
@@ -1193,7 +1203,7 @@ def test_chat_record_failure_after_send_is_logged_not_shown(state, seed_conn, no
     with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
         ask(bot, state)
 
-    assert bot.texts() == ["Delivered."]
+    assert bot.texts() == [labelled("Delivered.")]
     assert "could not record the exchange" in caplog.text
 
 
@@ -1231,7 +1241,7 @@ def test_chat_uses_chat_llm_when_set(state, seed_conn, no_search):
 
     ask(bot, state)
 
-    assert bot.texts() == ["From chat client."]
+    assert bot.texts() == [labelled("From chat client.")]
     assert state.llm.call_count == 0
 
 
@@ -1243,7 +1253,7 @@ def test_chat_falls_back_to_digest_llm_without_chat_llm(state, seed_conn, no_sea
 
     ask(bot, state)
 
-    assert bot.texts() == ["From digest client."]
+    assert bot.texts() == [labelled("From digest client.")]
 
 
 def test_chat_question_and_headline_are_the_background_query(state, seed_conn, no_search):
@@ -1453,7 +1463,7 @@ def test_plain_text_within_window_continues_the_latest_story(state, seed_conn, n
     with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
         run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
 
-    assert bot.texts() == ["Follow-up answer."]
+    assert bot.texts() == [labelled("Follow-up answer.")]
     assert '<turn role="assistant">Earlier answer.</turn>' in state.chat_llm.calls[0].prompt
     assert bot.sent[0][2]["reply_parameters"].message_id == 501
     assert chat_turns(seed_conn, story_id)[-2:] == [
@@ -1625,3 +1635,42 @@ def test_log_path_answer_failure_logs_no_content(state, seed_conn, no_search, ca
     lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION, reply_to=77), make_context(bot, state)))
 
     assert len(lines) == 1 and "answered" in lines[0]
+
+
+# --- chat provenance label / web-search note ----------------------------------------------------
+
+
+def test_chat_general_answer_is_labelled_but_stored_bare(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("Generally, a benchmark.", source="general")])
+    bot = StubBot()
+
+    ask(bot, state, "What is it?")
+
+    (text,) = bot.texts()
+    assert text == f"<b>{SOURCE_LABELS['general']}</b>\n\nGenerally, a benchmark."
+    assert "ℹ️" in text
+    answer_id = bot.message_ids(CHAT)[0]
+    assert chat_turns(seed_conn, story_id)[-1] == ("assistant", "Generally, a benchmark.", answer_id)
+
+
+def test_chat_web_search_answer_shows_the_note(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("I can't say.", needs_web_search=True, search_query="who is ceo now")])
+    bot = StubBot()
+
+    ask(bot, state, "Who runs it now?")
+
+    (text,) = bot.texts()
+    assert text.endswith(f"<i>{WEB_SEARCH_NOTE}</i>")
+    assert "who is ceo now" not in text
+
+
+def test_chat_answer_without_web_search_has_no_note(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("Done.")])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert WEB_SEARCH_NOTE not in bot.texts()[0]

@@ -514,7 +514,9 @@ async def answer_reply(
         finally:
             typing.cancel()
 
-        text = format_chat_answer(reply.answer, reply.cited_articles)
+        text = format_chat_answer(
+            reply.answer, reply.cited_articles, source=reply.source, needs_web_search=reply.needs_web_search
+        )
         delivered: list = []  # filled part by part, so a failure after part 1 still records part 1
         try:
             await send_html(context.bot, chat_id, text, reply_to=message.message_id, sent=delivered)

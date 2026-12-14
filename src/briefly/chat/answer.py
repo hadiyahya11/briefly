@@ -19,6 +19,10 @@ Context for one question, in order of trust:
 Then **one** structured LLM call (``ChatAnswer``), and its cited ids are
 checked against the ids actually put in the prompt: an id the model invents
 (or copies from an article text) is dropped rather than turned into a link.
+The answer may use general knowledge for definitions and background (never
+for story facts); ``source`` says which, and is sanity-checked against the
+citations (``reconcile_source``). ``needs_web_search`` / ``search_query``
+flag questions neither the articles nor general knowledge can answer.
 
 ``answer_question`` doesn't save anything: the caller records the turns only
 once the answer has been delivered, so a failed send leaves no half-turn in
@@ -37,7 +41,7 @@ from briefly.bot.format import truncate
 from briefly.index.store import hybrid_search
 from briefly.llm.client import LLMClient, LLMError
 from briefly.llm.prompts import CHAT_SYSTEM, build_chat_prompt
-from briefly.llm.schemas import ChatAnswer
+from briefly.llm.schemas import ChatAnswer, Source
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,9 @@ class ChatReply:
     ``cited_articles`` are the rows of ``cited_ids`` (story and background),
     in citation order, for the source links. ``background_ids`` are the
     archive articles that were in the prompt, cited or not (for logs/evals).
+    ``source`` is where the answer comes from ("articles", "general",
+    "mixed"), shown as a label above it; ``needs_web_search`` and
+    ``search_query`` flag a question only a web search could answer.
     """
 
     answer: str
@@ -58,6 +65,26 @@ class ChatReply:
     background_ids: tuple[int, ...]
     prompt_chars: int
     model: str
+    source: Source
+    needs_web_search: bool
+    search_query: str
+
+
+def reconcile_source(source: Source, cited_ids: Sequence[int], *, story_id: int | None = None) -> Source:
+    """``source`` corrected against the (validated) citations.
+
+    "general" with citations is a contradiction, and the citations are the
+    more concrete signal (they name actual articles, and they become the
+    "Sources:" links under the answer), so it becomes "mixed". "articles" with no
+    valid citation is kept (an answer like "the articles don't say" is still
+    about the articles, and the model may just have left cited_ids empty);
+    it's only logged, since guessing "general" there could mislabel it.
+    """
+    if source == "general" and cited_ids:
+        return "mixed"
+    if source == "articles" and not cited_ids:
+        logger.debug("story %s: source=articles but no valid cited ids, keeping it", story_id)
+    return source
 
 
 def select_story_articles(
@@ -184,11 +211,15 @@ def answer_question(
     # trust the citations over the model's own flag: it may forget to set it
     used_background = bool(set(cited) & set(background_ids)) or (result.used_background and bool(background))
 
+    source = reconcile_source(result.source, cited, story_id=story_id)
+    search_query = result.search_query.strip() if result.needs_web_search else ""
+
     model = getattr(llm, "last_model", None) or "unknown"
     logger.info(
         "story %s: answered (model=%s, prompt %d chars, %d story + %d background articles, %d history turns, "
-        "cited %s)",
+        "cited %s, source=%s, needs_web_search=%s)",
         story_id, model, len(prompt), len(story_rows), len(background), len(history), list(cited),
+        source, result.needs_web_search,
     )
     return ChatReply(
         answer=answer,
@@ -198,4 +229,7 @@ def answer_question(
         background_ids=background_ids,
         prompt_chars=len(prompt),
         model=model,
+        source=source,
+        needs_web_search=result.needs_web_search,
+        search_query=search_query,
     )

@@ -13,6 +13,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+# where a chat answer comes from (ChatAnswer.source, chat.answer.ChatReply.source)
+Source = Literal["articles", "general", "mixed"]
+
 
 class StorySummary(BaseModel):
     """One story of the digest, written from one cluster of articles."""
@@ -74,13 +77,22 @@ class PairLabels(BaseModel):
 
 
 class ChatAnswer(BaseModel):
-    """The answer to a user's question about one story (reply-to-story chat)."""
+    """The answer to a user's question about one story (reply-to-story chat).
+
+    ``source`` and ``needs_web_search`` make the provenance explicit: story
+    facts may only come from the articles, but definitions and background may
+    use the model's general knowledge, and the user is told which is which
+    (a label above the answer). They have no defaults on purpose: an answer
+    that omits them fails validation (and is asked for once more) instead of
+    silently passing as "from the articles".
+    """
 
     answer: str = Field(
         description=(
             "The answer in plain text (no Markdown, no HTML), a few short paragraphs separated by "
-            "blank lines, saying which source reports what. If the articles don't contain the "
-            "answer, say so plainly."
+            "blank lines, saying which source reports what. Story facts only from the articles; "
+            "any general-knowledge part is introduced as such (e.g. \"Generally, ...\"), never "
+            "attributed to an outlet. If neither answers the question, say so plainly."
         )
     )
     cited_ids: list[int] = Field(
@@ -88,4 +100,24 @@ class ChatAnswer(BaseModel):
     )
     used_background: bool = Field(
         description="True if the answer uses any <background> article, false if only the story's articles."
+    )
+    source: Source = Field(
+        description=(
+            "Where the answer comes from: \"articles\" = only the provided story/background "
+            "articles; \"general\" = only your own general knowledge (nothing from the articles, "
+            "cited_ids empty); \"mixed\" = article facts plus general-knowledge explanation."
+        )
+    )
+    needs_web_search: bool = Field(
+        description=(
+            "True when neither the articles nor reliable general knowledge answer the question: "
+            "events after your knowledge, very recent or niche facts, current prices or standings, "
+            "later developments of this story. False otherwise."
+        )
+    )
+    search_query: str = Field(
+        description=(
+            "If needs_web_search is true: a concise English web search query (a few keywords) that "
+            "would answer the question. Empty string if needs_web_search is false."
+        )
     )

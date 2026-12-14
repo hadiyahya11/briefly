@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 from qdrant_client import models
 
 from briefly import config, db
@@ -66,8 +67,12 @@ def search(monkeypatch):
     return spy
 
 
-def reply(answer="The answer.", cited=(), used_background=False):
-    return ChatAnswer(answer=answer, cited_ids=list(cited), used_background=used_background)
+def reply(answer="The answer.", cited=(), used_background=False, *, source="articles",
+          needs_web_search=False, search_query=""):
+    return ChatAnswer(
+        answer=answer, cited_ids=list(cited), used_background=used_background,
+        source=source, needs_web_search=needs_web_search, search_query=search_query,
+    )
 
 
 def ask(conn, sent, llm, question="Why does it matter?", qdrant="QDRANT", now=NOW):
@@ -428,3 +433,123 @@ def test_answer_question_background_window_uses_now(conn, search):
     ask(conn, sent, FakeLLM([reply()]), now=now)
 
     assert search.calls[0][2]["since"] == now - timedelta(days=config.ARTICLE_RETENTION_DAYS)
+
+
+# --- ChatAnswer schema: provenance fields -----------------------------------------------
+
+VALID_ANSWER = dict(
+    answer="A.", cited_ids=[], used_background=False, source="articles", needs_web_search=False, search_query="",
+)
+
+
+@pytest.mark.parametrize("field", ["source", "needs_web_search", "search_query"])
+def test_chat_answer_provenance_field_is_required(field):
+    """No defaults on purpose: a reply that omits them must fail validation, not pass as "articles"."""
+    data = {k: v for k, v in VALID_ANSWER.items() if k != field}
+
+    with pytest.raises(ValidationError) as excinfo:
+        ChatAnswer.model_validate(data)
+
+    assert field in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["web", "Articles", "", "both"])
+def test_chat_answer_rejects_unknown_source(value):
+    with pytest.raises(ValidationError):
+        ChatAnswer.model_validate({**VALID_ANSWER, "source": value})
+
+
+@pytest.mark.parametrize("value", ["articles", "general", "mixed"])
+def test_chat_answer_accepts_each_source(value):
+    assert ChatAnswer.model_validate({**VALID_ANSWER, "source": value}).source == value
+
+
+# --- reconcile_source -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "source, cited, expected",
+    [
+        ("general", [3], "mixed"),  # general + valid citations is a contradiction: citations win
+        ("general", [], "general"),
+        ("articles", [], "articles"),  # "the articles don't say" is still about the articles
+        ("articles", [3, 4], "articles"),
+        ("mixed", [], "mixed"),
+        ("mixed", [3], "mixed"),
+    ],
+)
+def test_reconcile_source(source, cited, expected):
+    assert chat.reconcile_source(source, cited, story_id=1) == expected
+
+
+# --- answer_question: provenance -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source", ["articles", "general", "mixed"])
+def test_answer_question_passes_source_through(conn, search, source):
+    sent = sent_story(conn)
+    cited = [sent.story.article_ids[0]] if source != "general" else []
+
+    result = ask(conn, sent, FakeLLM([reply(cited=cited, source=source)]))
+
+    assert result.source == source
+
+
+def test_answer_question_general_with_valid_citation_becomes_mixed(conn, search):
+    sent = sent_story(conn)
+
+    result = ask(conn, sent, FakeLLM([reply(cited=[sent.story.article_ids[0]], source="general")]))
+
+    assert result.source == "mixed"
+
+
+def test_answer_question_general_with_only_invented_ids_stays_general(conn, search):
+    """Invented ids are dropped before reconciling, so they can't turn "general" into "mixed"."""
+    sent = sent_story(conn)
+
+    result = ask(conn, sent, FakeLLM([reply(cited=[4242], source="general")]))
+
+    assert result.cited_ids == ()
+    assert result.source == "general"
+
+
+def test_answer_question_articles_without_citations_stays_articles(conn, search):
+    sent = sent_story(conn)
+
+    result = ask(conn, sent, FakeLLM([reply(cited=[], source="articles")]))
+
+    assert result.source == "articles"
+
+
+def test_answer_question_keeps_search_query_when_web_search_needed(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([reply(needs_web_search=True, search_query="  nasa artemis latest news  ")])
+
+    result = ask(conn, sent, llm)
+
+    assert result.needs_web_search is True
+    assert result.search_query == "nasa artemis latest news"
+
+
+def test_answer_question_blanks_search_query_when_web_search_not_needed(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([reply(needs_web_search=False, search_query="stray query the model left in")])
+
+    result = ask(conn, sent, llm)
+
+    assert result.needs_web_search is False
+    assert result.search_query == ""
+
+
+def test_answer_question_log_has_provenance_but_not_question_or_query(conn, search, caplog):
+    sent = sent_story(conn)
+    llm = FakeLLM([reply(source="general", needs_web_search=True, search_query="zqxsearchmarker")])
+
+    with caplog.at_level(logging.DEBUG, logger="briefly.chat.answer"):
+        ask(conn, sent, llm, question="What about zqxquestionmarker?")
+
+    (line,) = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and "answered" in r.getMessage()]
+    assert "source=general" in line
+    assert "needs_web_search=True" in line
+    assert "zqxquestionmarker" not in caplog.text
+    assert "zqxsearchmarker" not in caplog.text

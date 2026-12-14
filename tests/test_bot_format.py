@@ -8,6 +8,8 @@ from briefly import config
 from briefly.bot.format import (
     ELLIPSIS,
     REPLY_HINT,
+    SOURCE_LABELS,
+    WEB_SEARCH_NOTE,
     format_chat_answer,
     format_digest_header,
     format_story,
@@ -523,5 +525,69 @@ def test_format_chat_answer_long_answer_with_sources_splits_into_valid_messages(
     assert len(chunks) > 1
     for chunk in chunks:
         assert len(chunk) <= 1000
+        assert_balanced(chunk)
+        assert_no_split_entity(chunk)
+
+
+# --- format_chat_answer: provenance label and web-search note --------------------------------
+
+
+@pytest.mark.parametrize("source", ["articles", "general", "mixed"])
+def test_format_chat_answer_label_is_bold_first_block(source):
+    text = format_chat_answer("Answer.", [], source=source)
+
+    first, rest = text.split("\n\n", 1)
+    assert first == f"<b>{SOURCE_LABELS[source]}</b>"
+    assert rest == "Answer."
+
+
+def test_format_chat_answer_label_is_escaped(monkeypatch):
+    monkeypatch.setitem(SOURCE_LABELS, "articles", "A & <B>")
+
+    text = format_chat_answer("Answer.", [], source="articles")
+
+    assert text.startswith("<b>A &amp; &lt;B&gt;</b>\n\n")
+
+
+@pytest.mark.parametrize("source", [None, "web", ""])
+def test_format_chat_answer_no_label_without_known_source(source):
+    assert format_chat_answer("Answer.", [], source=source) == "Answer."
+
+
+def test_format_chat_answer_web_note_is_last_italic_block():
+    text = format_chat_answer("Answer.", [article(1, "BBC")], source="mixed", needs_web_search=True)
+
+    blocks = text.split("\n\n")
+    assert blocks[-1] == f"<i>{WEB_SEARCH_NOTE}</i>"
+    assert blocks[-2].startswith("<i>Sources:</i> ")
+
+
+def test_format_chat_answer_no_web_note_by_default():
+    assert WEB_SEARCH_NOTE not in format_chat_answer("Answer.", [], source="general")
+
+
+def test_format_chat_answer_label_answer_sources_order():
+    text = format_chat_answer("First.\n\nSecond.", [article(1, "BBC")], source="articles")
+
+    blocks = text.split("\n\n")
+    assert blocks[0] == f"<b>{SOURCE_LABELS['articles']}</b>"
+    assert blocks[1:3] == ["First.", "Second."]
+    assert blocks[3].startswith("<i>Sources:</i> ")
+    assert len(blocks) == 4
+
+
+def test_format_chat_answer_near_limit_with_label_splits_within_telegram_limit():
+    """A max-length answer of escape-heavy text, plus label, links and note, still fits Telegram parts."""
+    answer = "\n\n".join("<x> & " * 50 for _ in range(20))  # well over the cap before escaping
+    cited = [article(i, f"Outlet {i}") for i in range(1, 8)]
+    text = format_chat_answer(answer, cited, source="mixed", needs_web_search=True)
+
+    chunks = split_message(text, config.TELEGRAM_MAX_MESSAGE_CHARS)
+
+    assert len(chunks) > 1
+    assert chunks[0].startswith(f"<b>{SOURCE_LABELS['mixed']}</b>")
+    assert chunks[-1].endswith(f"<i>{WEB_SEARCH_NOTE}</i>")
+    for chunk in chunks:
+        assert len(chunk) <= config.TELEGRAM_MAX_MESSAGE_CHARS
         assert_balanced(chunk)
         assert_no_split_entity(chunk)

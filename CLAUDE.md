@@ -35,7 +35,7 @@ One process: python-telegram-bot's `JobQueue` schedules ingestion (every `INGEST
 2. **Index** (`index/`): FastEmbed embeddings go into local embedded Qdrant (`data/qdrant_storage`) with a named dense vector `"dense"` (`BAAI/bge-small-en-v1.5`, 384-d) and a BM25 sparse vector `"text"` (IDF modifier). Hybrid search fuses the two with RRF.
 3. **Cluster**: within each topic, over the last `CLUSTER_WINDOW_HOURS`, agglomerative clustering on cosine distance. Clusters are ranked by number of distinct sources, then recency.
 4. **Digest** (`llm/`): one structured Gemini call per topic (Pydantic `response_schema`) keeps usage within the free tier. Digests and Telegram message ID → cluster mappings are stored in SQLite.
-5. **Chat** (`bot/`): a reply to a story message is answered from that cluster's full articles, plus archive hybrid search for background and the last N chat turns. Per-job Gemini models: digests use `GEMINI_MODEL` (Flash, ~3 calls/day), chat uses `CHAT_GEMINI_MODEL` (Flash-Lite, larger free-tier quota).
+5. **Chat** (`bot/`): a reply to a story message is answered from that cluster's full articles, plus archive hybrid search for background and the last N chat turns; general knowledge only for definitions/background, labelled by source. Per-job Gemini models: digests use `GEMINI_MODEL` (Flash, ~3 calls/day), chat uses `CHAT_GEMINI_MODEL` (Flash-Lite, larger free-tier quota).
 
 `src/briefly/config.py` is the single source of truth for paths (all built from `PROJECT_ROOT`, so commands work from any directory), model names, tunables and secrets.
 

@@ -378,7 +378,8 @@ def test_answer_story_question_opens_its_own_connection_and_answers(db_path, set
         return real_open(path)
 
     monkeypatch.setattr(pipeline, "open_db", spy_open)
-    llm = FakeLLM([ChatAnswer(answer="Because.", cited_ids=list(sent.story.article_ids), used_background=False)])
+    llm = FakeLLM([ChatAnswer(answer="Because.", cited_ids=list(sent.story.article_ids), used_background=False,
+                              source="articles", needs_web_search=False, search_query="")])
 
     reply = pipeline.answer_story_question(db_path, "QDRANT", llm, sent, "Why?", NOW)
 
@@ -392,7 +393,8 @@ def test_answer_story_question_works_from_a_worker_thread(db_path, setup_conn, m
     """The bot calls it through asyncio.to_thread: the connection must belong to that thread."""
     sent = mapped_story(db_path, setup_conn)
     monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
-    llm = FakeLLM([ChatAnswer(answer="Ok.", cited_ids=[], used_background=False)])
+    llm = FakeLLM([ChatAnswer(answer="Ok.", cited_ids=[], used_background=False,
+                              source="articles", needs_web_search=False, search_query="")])
     result = {}
 
     worker = threading.Thread(
