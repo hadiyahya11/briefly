@@ -93,6 +93,9 @@ CHAT_ARTICLE_CHARS = 4000  # text per story article (more than the digest: one s
 CHAT_BACKGROUND_ARTICLES = 4  # archive articles (same topic, last ARTICLE_RETENTION_DAYS) for background
 CHAT_BACKGROUND_CHARS = 1500  # text per background article: context, not the main source
 CHAT_HISTORY_TURNS = 6  # previous messages (user + assistant) about this story sent back to the model
+# A plain (non-reply) message continues the chat's latest story conversation
+# if its last turn is at most this old; otherwise the user gets the "use Reply" hint.
+CHAT_FOLLOWUP_WINDOW_MINUTES = 30
 CHAT_MAX_QUESTION_CHARS = 1000  # longer questions are refused (prompt size, abuse)
 CHAT_COOLDOWN_SECONDS = 10  # min. gap between two questions of one chat (free-tier Gemini quota)
 CHAT_MAX_ANSWER_CHARS = 2500  # the answer text is cut to this (plain text, before escaping)

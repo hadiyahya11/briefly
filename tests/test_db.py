@@ -940,3 +940,120 @@ def test_answer_message_mapped_like_a_story_message_resolves_to_the_same_story(c
         found = db.get_story_for_message(conn, 42, answer_message)
         assert found.story == original.story
         assert (found.topic, found.digest_id) == (original.topic, original.digest_id)
+
+
+# --- get_latest_discussed_story (plain-text follow-ups) ----------------------------------
+
+
+def test_get_latest_discussed_story_none_without_turns(conn):
+    story_with_message(conn)
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED - timedelta(days=1)) is None
+
+
+def test_get_latest_discussed_story_returns_the_story_of_the_latest_turn(conn):
+    digest_id, story_id, (a, b, c) = story_with_message(conn)
+    turn(conn, story_id, "user", "q", message_id=501)
+    turn(conn, story_id, "assistant", "a", message_id=1001)
+
+    sent = db.get_latest_discussed_story(conn, 42, since=PUBLISHED - timedelta(minutes=30))
+
+    assert isinstance(sent, db.SentStory)
+    assert (sent.chat_id, sent.message_id, sent.topic, sent.digest_id) == (42, 1001, "science", digest_id)
+    assert sent.story.id == story_id
+    assert sent.story.article_ids == (c, a, b)
+    assert sent.digest_created_at == PUBLISHED
+
+
+def test_get_latest_discussed_story_message_id_may_be_none(conn):
+    _, story_id, _ = story_with_message(conn)
+    turn(conn, story_id, "assistant", "a", message_id=None)
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED).message_id is None
+
+
+@pytest.mark.parametrize(
+    "turn_offset, expected_found",
+    [
+        (timedelta(0), True),  # exactly at since: included
+        (timedelta(seconds=1), True),
+        (-timedelta(seconds=1), False),  # one second before since
+        (-timedelta(days=1), False),
+    ],
+)
+def test_get_latest_discussed_story_window_boundary(conn, turn_offset, expected_found):
+    _, story_id, _ = story_with_message(conn)
+    since = PUBLISHED
+    turn(conn, story_id, created_at=since + turn_offset)
+
+    assert (db.get_latest_discussed_story(conn, 42, since=since) is not None) is expected_found
+
+
+def test_get_latest_discussed_story_since_in_another_timezone(conn):
+    _, story_id, _ = story_with_message(conn)
+    turn(conn, story_id, created_at=datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc))
+
+    since_paris = datetime(2026, 12, 14, 10, 0, tzinfo=PARIS)  # == 09:00 UTC
+    assert db.get_latest_discussed_story(conn, 42, since=since_paris) is not None
+    assert db.get_latest_discussed_story(conn, 42, since=since_paris + timedelta(seconds=1)) is None
+
+
+def test_get_latest_discussed_story_only_the_latest_turn_counts(conn):
+    """The latest conversation wins over an older one, both inside the window."""
+    _, old_story, _ = story_with_message(conn)
+    new_story_id = new_story(conn, new_digest(conn), headline="newer")
+    turn(conn, old_story, created_at=PUBLISHED + timedelta(minutes=10))
+    turn(conn, new_story_id, created_at=PUBLISHED + timedelta(minutes=20))
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED).story.id == new_story_id
+
+
+def test_get_latest_discussed_story_latest_by_id_not_timestamp(conn):
+    _, first, _ = story_with_message(conn)
+    second = new_story(conn, new_digest(conn), headline="second")
+    turn(conn, first, created_at=PUBLISHED + timedelta(minutes=5))
+    turn(conn, second, created_at=PUBLISHED)  # inserted last, earlier timestamp
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED).story.id == second
+
+
+def test_get_latest_discussed_story_latest_turn_too_old_gives_none_even_if_older_turns_differ(conn):
+    _, first, _ = story_with_message(conn)
+    second = new_story(conn, new_digest(conn), headline="second")
+    turn(conn, first, created_at=PUBLISHED + timedelta(hours=1))
+    turn(conn, second, created_at=PUBLISHED)  # latest turn (by id), outside the window
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED + timedelta(minutes=30)) is None
+
+
+def test_get_latest_discussed_story_ignores_other_chats(conn):
+    _, story_id, _ = story_with_message(conn)
+    turn(conn, story_id, chat_id=43)
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED) is None
+    assert db.get_latest_discussed_story(conn, 43, since=PUBLISHED).chat_id == 43
+
+
+def test_get_latest_discussed_story_gone_after_digest_delete(conn):
+    digest_id, story_id, _ = story_with_message(conn)
+    turn(conn, story_id)
+    conn.commit()
+
+    with conn:
+        conn.execute("DELETE FROM digests WHERE id = ?", (digest_id,))
+
+    assert db.get_latest_discussed_story(conn, 42, since=PUBLISHED) is None
+
+
+def test_get_story_for_message_after_refactor_matches_latest_discussed_story(conn):
+    """Both lookups share _sent_story: same story, each with its own message id."""
+    _, story_id, _ = story_with_message(conn, chat_id=42, message_id=7)
+    turn(conn, story_id, message_id=900)
+
+    by_message = db.get_story_for_message(conn, 42, 7)
+    by_turn = db.get_latest_discussed_story(conn, 42, since=PUBLISHED)
+
+    assert by_message.story == by_turn.story
+    assert (by_message.message_id, by_turn.message_id) == (7, 900)
+    assert (by_message.topic, by_message.digest_id, by_message.digest_created_at) == (
+        by_turn.topic, by_turn.digest_id, by_turn.digest_created_at)

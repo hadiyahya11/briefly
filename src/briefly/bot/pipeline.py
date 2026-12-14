@@ -19,13 +19,13 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
 from qdrant_client import QdrantClient
 
-from briefly import db
+from briefly import config, db
 from briefly.bot.format import format_digest_header, format_story
 from briefly.chat import ChatReply, answer_question
 from briefly.digest.digest import build_topic_digest, save_digest
@@ -204,6 +204,13 @@ def record_story_messages(db_path: Path, records: Sequence[tuple[int, int, int]]
                 db.save_story_message(
                     conn, chat_id=chat_id, message_id=message_id, story_id=story_id, sent_at=sent_at
                 )
+
+
+def lookup_followup_story(db_path: Path, chat_id: int, now: datetime) -> db.SentStory | None:
+    """The story this chat discussed last, if within ``CHAT_FOLLOWUP_WINDOW_MINUTES`` (plain-text follow-ups)."""
+    since = now - timedelta(minutes=config.CHAT_FOLLOWUP_WINDOW_MINUTES)
+    with open_db(db_path) as conn:
+        return db.get_latest_discussed_story(conn, chat_id, since=since)
 
 
 def lookup_story(db_path: Path, chat_id: int, message_id: int) -> db.SentStory | None:

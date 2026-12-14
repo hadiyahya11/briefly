@@ -93,7 +93,10 @@ logger = logging.getLogger(__name__)
 STATE_KEY = "state"
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 GENERIC_ERROR = "Something went wrong, try again later."
-TEXT_HINT = "Send /digest for today's news, or reply to a story message to ask about it. /help lists the commands."
+TEXT_HINT = (
+    "To ask about a story, swipe left on it (or long-press → Reply) and type your question. "
+    "/digest sends today's news, /help lists the commands."
+)
 NOT_A_STORY = (
     "I can only discuss stories from a digest: reply to a story message (or to one of my answers about it)."
 )
@@ -397,16 +400,43 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await deliver_topic(context.bot, state, topic, [chat_id], notify_chat=chat_id)
 
 
+def log_text_path(chat_id: int, path: str, story_id: int | None = None) -> None:
+    """One INFO line per incoming text message: which path it took (never its content).
+
+    Paths: answered / follow-up (a question goes to the LLM), hint,
+    not-a-story, empty, too-long, cooldown. Enough to diagnose "the bot
+    didn't answer" from the logs without logging what users write.
+    """
+    if story_id is None:
+        logger.info("chat %s: text -> %s", chat_id, path)
+    else:
+        logger.info("chat %s: text -> %s (story %s)", chat_id, path, story_id)
+
+
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Plain text: a reply to a story (or to an answer about one) is a question; anything else gets a hint."""
+    """Plain text: a question about a story, or a hint.
+
+    * A reply to a story message (or to an answer about one) asks about that story.
+    * A plain message (no Reply) continues the story this chat discussed last,
+      if that was within ``CHAT_FOLLOWUP_WINDOW_MINUTES``: users often type a
+      follow-up without using Telegram's Reply.
+    * Anything else gets a hint explaining how to reply to a story.
+    """
+    state = _state(context)
     message = update.effective_message
+    chat_id = message.chat_id
     replied = message.reply_to_message
     if replied is None:
-        await message.reply_text(TEXT_HINT)
+        sent = await asyncio.to_thread(pipeline.lookup_followup_story, state.db_path, chat_id, state.clock())
+        if sent is None:
+            log_text_path(chat_id, "hint")
+            await message.reply_text(TEXT_HINT)
+            return
+        await answer_reply(update, context, sent, path="follow-up")
         return
-    state = _state(context)
-    sent = await asyncio.to_thread(pipeline.lookup_story, state.db_path, message.chat_id, replied.message_id)
+    sent = await asyncio.to_thread(pipeline.lookup_story, state.db_path, chat_id, replied.message_id)
     if sent is None:
+        log_text_path(chat_id, "not-a-story")
         await message.reply_text(NOT_A_STORY)
         return
     await answer_reply(update, context, sent)
@@ -436,7 +466,9 @@ async def keep_typing(bot, chat_id: int) -> None:
         logger.debug("chat %s: typing action failed", chat_id, exc_info=True)
 
 
-async def answer_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, sent: db.SentStory) -> None:
+async def answer_reply(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, sent: db.SentStory, *, path: str = "answered"
+) -> None:
     """Answer a question about the story ``sent`` and record the exchange.
 
     Guards first (empty/too long, per-chat cooldown), then the per-chat lock,
@@ -449,14 +481,17 @@ async def answer_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, sent:
     chat_id = message.chat_id
     question = (message.text or "").strip()
     if not question:
+        log_text_path(chat_id, "empty", sent.story.id)
         await message.reply_text(EMPTY_QUESTION)
         return
     if len(question) > config.CHAT_MAX_QUESTION_CHARS:
+        log_text_path(chat_id, "too-long", sent.story.id)
         await message.reply_text(QUESTION_TOO_LONG)
         return
     asked_at = state.clock()
     wait = cooldown_left(state, chat_id, asked_at)
     if wait > 0:
+        log_text_path(chat_id, "cooldown", sent.story.id)
         await message.reply_text(
             f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in {math.ceil(wait)} s."
         )
@@ -465,7 +500,7 @@ async def answer_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, sent:
 
     lock = state.chat_locks.setdefault(chat_id, asyncio.Lock())
     async with lock:
-        logger.info("chat %s: question about story %s (%d chars)", chat_id, sent.story.id, len(question))
+        log_text_path(chat_id, path, sent.story.id)
         typing = asyncio.create_task(keep_typing(context.bot, chat_id))
         try:
             reply = await asyncio.to_thread(

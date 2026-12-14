@@ -1430,3 +1430,198 @@ def test_deliver_topic_logs_the_model_of_a_new_build(state, ai_clusters, caplog)
         run(app.deliver_topic(StubBot(), state, AI, [CHAT]))
 
     assert "built by model fake-echo" in caplog.text
+
+
+# --- plain-text follow-ups -----------------------------------------------------------------
+
+
+def discuss(state, seed_conn, story_id, at, chat_id=CHAT, message_id=1001):
+    """Record a delivered exchange about ``story_id`` answered at ``at``."""
+    pipeline.record_chat_exchange(
+        state.db_path, chat_id=chat_id, story_id=story_id, question="Earlier?", question_message_id=400,
+        answer="Earlier answer.", answer_message_ids=[message_id], asked_at=at, answered_at=at,
+    )
+
+
+def test_plain_text_within_window_continues_the_latest_story(state, seed_conn, no_search, clock, caplog):
+    story_id = map_story(state, seed_conn)
+    discuss(state, seed_conn, story_id, NOW)
+    clock.advance(config.CHAT_FOLLOWUP_WINDOW_MINUTES * 60)  # exactly at the edge
+    state.chat_llm = FakeLLM([chat_reply("Follow-up answer.")])
+    bot = StubBot()
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
+
+    assert bot.texts() == ["Follow-up answer."]
+    assert '<turn role="assistant">Earlier answer.</turn>' in state.chat_llm.calls[0].prompt
+    assert bot.sent[0][2]["reply_parameters"].message_id == 501
+    assert chat_turns(seed_conn, story_id)[-2:] == [
+        ("user", "And then?", 501), ("assistant", "Follow-up answer.", bot.message_ids(CHAT)[0]),
+    ]
+    assert f"text -> follow-up (story {story_id})" in caplog.text
+
+
+def test_text_hint_explains_how_to_reply_to_a_story():
+    assert "Reply" in app.TEXT_HINT
+    assert "/digest" in app.TEXT_HINT and "/help" in app.TEXT_HINT
+
+
+def test_plain_text_just_outside_the_window_gets_hint(state, seed_conn, no_search, clock):
+    story_id = map_story(state, seed_conn)
+    discuss(state, seed_conn, story_id, NOW)
+    clock.advance(config.CHAT_FOLLOWUP_WINDOW_MINUTES * 60 + 1)
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
+
+    assert bot.texts() == [app.TEXT_HINT]
+    assert state.chat_llm.call_count == 0
+
+
+def test_plain_text_follow_up_uses_only_the_latest_discussed_story(state, seed_conn, no_search, clock):
+    seed_digest(seed_conn, stories=((("BBC", True),), (("Verge", True),)))
+    s1, s2 = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories
+    discuss(state, seed_conn, s1.id, NOW, message_id=1001)
+    discuss(state, seed_conn, s2.id, NOW + timedelta(minutes=1), message_id=1002)
+    clock.advance(120)
+    state.chat_llm = FakeLLM([chat_reply()])
+
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "More?"), make_context(bot, state)))
+
+    assert "Headline 2" in state.chat_llm.calls[0].prompt
+    assert "Headline 1" not in state.chat_llm.calls[0].prompt
+
+
+def test_plain_text_ignores_other_chats_turns(state, seed_conn, no_search, clock):
+    story_id = map_story(state, seed_conn, chat_id=7)
+    discuss(state, seed_conn, story_id, NOW, chat_id=7)
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
+
+    assert bot.texts() == [app.TEXT_HINT]
+    assert state.chat_llm.call_count == 0
+
+
+def test_reply_to_non_story_message_gets_not_a_story_even_during_a_conversation(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    discuss(state, seed_conn, story_id, NOW)
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "why?", reply_to=12), make_context(bot, state)))
+
+    assert bot.texts() == [app.NOT_A_STORY]
+    assert state.chat_llm.call_count == 0
+
+
+def test_plain_text_follow_up_still_respects_the_cooldown(state, seed_conn, no_search, clock):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("First.")])
+    bot = StubBot()
+    ask(bot, state, update_id=1)
+    clock.advance(1)
+
+    run(app.text_message(make_update(bot, "And then?", update_id=2), make_context(bot, state)))
+
+    assert bot.texts()[-1].startswith("Easy, one question every")
+    assert state.chat_llm.call_count == 1
+    assert chat_turns(seed_conn, story_id)[-1][1] == "First."
+
+
+# --- log_text_path: one INFO line per path, never the content -----------------------------
+
+SECRET_QUESTION = "zebra-quokka-7731 what about my bank?"
+
+
+def path_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == "briefly.bot.app" and r.levelno == logging.INFO and " text -> " in r.getMessage()]
+
+
+def run_logged(caplog, coro):
+    with caplog.at_level(logging.DEBUG):
+        run(coro)
+    assert SECRET_QUESTION.split()[0] not in caplog.text
+    return path_lines(caplog)
+
+
+def test_log_path_answered(state, seed_conn, no_search, caplog):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION, reply_to=77), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> answered (story {story_id})"]
+
+
+def test_log_path_follow_up(state, seed_conn, no_search, clock, caplog):
+    story_id = map_story(state, seed_conn)
+    discuss(state, seed_conn, story_id, NOW)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> follow-up (story {story_id})"]
+
+
+def test_log_path_hint(state, caplog):
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> hint"]
+
+
+def test_log_path_not_a_story(state, caplog):
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION, reply_to=12), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> not-a-story"]
+
+
+def test_log_path_empty(state, seed_conn, caplog):
+    story_id = map_story(state, seed_conn)
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, "   ", reply_to=77), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> empty (story {story_id})"]
+
+
+def test_log_path_too_long(state, seed_conn, caplog):
+    story_id = map_story(state, seed_conn)
+    bot = StubBot()
+    long_question = SECRET_QUESTION + " " + "x" * config.CHAT_MAX_QUESTION_CHARS
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, long_question, reply_to=77), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> too-long (story {story_id})"]
+
+
+def test_log_path_cooldown(state, seed_conn, caplog):
+    story_id = map_story(state, seed_conn)
+    state.last_question_at[CHAT] = NOW
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION, reply_to=77), make_context(bot, state)))
+
+    assert lines == [f"chat {CHAT}: text -> cooldown (story {story_id})"]
+
+
+def test_log_path_answer_failure_logs_no_content(state, seed_conn, no_search, caplog):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([LLMError("down")])
+    bot = StubBot()
+
+    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION, reply_to=77), make_context(bot, state)))
+
+    assert len(lines) == 1 and "answered" in lines[0]

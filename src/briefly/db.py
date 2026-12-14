@@ -472,11 +472,13 @@ class SentStory:
 
     ``story.article_ids`` is the whole cluster (the chat answers from all of
     it), ``story.cited_ids`` the sources shown; ``topic`` scopes the archive
-    search, and ``digest_created_at`` dates the story.
+    search, and ``digest_created_at`` dates the story. ``message_id`` is the
+    message the story was found through (None for a plain-text follow-up
+    whose last turn has no recorded message).
     """
 
     chat_id: int
-    message_id: int
+    message_id: int | None
     topic: str
     digest_id: int
     digest_created_at: datetime
@@ -507,18 +509,26 @@ def get_story_for_message(conn: sqlite3.Connection, chat_id: int, message_id: in
     one sent before the bot recorded messages).
     """
     row = conn.execute(
-        """
-        SELECT sm.story_id, d.id AS digest_id, d.topic, d.created_at
-        FROM story_messages AS sm
-        JOIN digest_stories AS ds ON ds.id = sm.story_id
-        JOIN digests AS d ON d.id = ds.digest_id
-        WHERE sm.chat_id = ? AND sm.message_id = ?
-        """,
-        (chat_id, message_id),
+        "SELECT story_id FROM story_messages WHERE chat_id = ? AND message_id = ?", (chat_id, message_id)
     ).fetchone()
     if row is None:
         return None
-    story = next(s for s in _load_stories(conn, row["digest_id"]) if s.id == row["story_id"])
+    return _sent_story(conn, row["story_id"], chat_id=chat_id, message_id=message_id)
+
+
+def _sent_story(conn: sqlite3.Connection, story_id: int, *, chat_id: int, message_id: int) -> SentStory | None:
+    """A ``SentStory`` for ``story_id`` (with its digest's topic and date), or None if the story is gone."""
+    row = conn.execute(
+        """
+        SELECT d.id AS digest_id, d.topic, d.created_at
+        FROM digest_stories AS ds JOIN digests AS d ON d.id = ds.digest_id
+        WHERE ds.id = ?
+        """,
+        (story_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    story = next(s for s in _load_stories(conn, row["digest_id"]) if s.id == story_id)
     return SentStory(
         chat_id=chat_id,
         message_id=message_id,
@@ -598,3 +608,21 @@ def get_chat_turns(conn: sqlite3.Connection, chat_id: int, story_id: int, limit:
         )
         for row in reversed(rows)
     ]
+
+
+def get_latest_discussed_story(conn: sqlite3.Connection, chat_id: int, *, since: datetime) -> SentStory | None:
+    """The story of this chat's most recent chat turn, if that turn is at or after ``since``; else None.
+
+    Lets a plain (non-reply) message continue the conversation: users often
+    type a follow-up without using Telegram's Reply. Only the latest turn
+    counts (by id), so the conversation the user just had wins, and an old
+    one never resumes by surprise once the window has passed.
+    ``message_id`` of the result is that turn's message (may be None).
+    """
+    row = conn.execute(
+        "SELECT story_id, message_id, created_at FROM chat_turns WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+        (chat_id,),
+    ).fetchone()
+    if row is None or row["created_at"] < to_utc_iso(since):
+        return None
+    return _sent_story(conn, row["story_id"], chat_id=chat_id, message_id=row["message_id"])

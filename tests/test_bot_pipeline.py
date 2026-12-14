@@ -482,3 +482,15 @@ def test_init_database_adds_chat_turns_to_older_database(tmp_path):
     with pipeline.open_db(path) as conn:
         names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "chat_turns" in names
+
+
+# --- lookup_followup_story -------------------------------------------------------------
+
+
+def test_lookup_followup_story_within_window(db_path, setup_conn, monkeypatch):
+    monkeypatch.setattr(pipeline.config, "CHAT_FOLLOWUP_WINDOW_MINUTES", 30)
+    sent = mapped_story(db_path, setup_conn)
+    record(db_path, sent.story.id, asked_at=NOW, answered_at=NOW)
+
+    assert pipeline.lookup_followup_story(db_path, 42, NOW + timedelta(minutes=30)).story.id == sent.story.id
+    assert pipeline.lookup_followup_story(db_path, 42, NOW + timedelta(minutes=31)) is None
