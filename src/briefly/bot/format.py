@@ -1,4 +1,4 @@
-"""Telegram message formatting for digests: pure functions, no I/O.
+"""Telegram message formatting for digests and chat answers: pure functions, no I/O.
 
 Messages use Telegram's **HTML** parse mode rather than MarkdownV2: HTML only
 needs ``<``, ``>``, ``&`` (and ``"`` in attributes) escaped, which
@@ -69,11 +69,19 @@ def source_links(
     cited = set(story.cited_ids)
     order = [i for i in story.article_ids if i in cited] + [i for i in story.article_ids if i not in cited]
     order += [i for i in story.cited_ids if i not in order]  # cited ids missing from article_ids
+    return outlet_links([by_id[i] for i in order if i in by_id], limit)
+
+
+def outlet_links(rows: Sequence[sqlite3.Row], limit: int = config.STORY_MAX_SOURCE_LINKS) -> list[str]:
+    """``<a href="url">Outlet</a>`` links for ``rows`` in order: each outlet's first article, at most ``limit``.
+
+    The shared core of ``source_links`` (digest stories) and
+    ``format_chat_answer`` (chat answers).
+    """
     links: list[str] = []
     seen_sources: set[str] = set()
-    for article_id in order:
-        row = by_id.get(article_id)
-        if row is None or row["source"] in seen_sources:
+    for row in rows:
+        if row["source"] in seen_sources:
             continue
         if not str(row["url"]).lower().startswith(("http://", "https://")):
             continue
@@ -125,6 +133,29 @@ def format_digest_header(
         return f"{title}\nNo stories in the last {window_hours:g} h."
     plural = "story" if n_stories == 1 else "stories"
     return f"{title}\nTop {n_stories} {plural}. Reply to any story to ask about it."
+
+
+def format_chat_answer(
+    answer: str,
+    cited_articles: Sequence[sqlite3.Row],
+    *,
+    max_chars: int = config.CHAT_MAX_ANSWER_CHARS,
+) -> str:
+    """A chat answer as Telegram HTML: the escaped answer (paragraphs kept), then a "Sources:" line.
+
+    The answer is plain text from the LLM, so it's escaped like everything
+    else and capped at ``max_chars`` (before escaping). Blank-line paragraphs
+    are kept and runs of blank lines collapsed, so ``split_message`` has
+    clean places to cut if the text plus links ever passes Telegram's limit.
+    Sources are one link per outlet in citation order; no line when nothing
+    linkable was cited (e.g. "the articles don't say").
+    """
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", truncate(answer, max_chars)) if p.strip()]
+    blocks = [_esc(p) for p in paragraphs]
+    links = outlet_links(cited_articles)
+    if links:
+        blocks.append("<i>Sources:</i> " + " · ".join(links))
+    return "\n\n".join(blocks)
 
 
 # --- splitting -------------------------------------------------------------

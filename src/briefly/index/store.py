@@ -197,6 +197,7 @@ def hybrid_search(
     mode: SearchMode = "hybrid",
     dense: TextEmbedding | None = None,
     sparse: SparseTextEmbedding | None = None,
+    dense_score_threshold: float | None = None,
 ) -> list[SearchHit]:
     """Return the articles most relevant to ``query``, best first.
 
@@ -209,6 +210,15 @@ def hybrid_search(
 
     Filters apply to every candidate list: ``topic``, ``since`` (aware
     datetime) and ``exclude_ids`` (e.g. the story's own articles).
+
+    ``dense_score_threshold`` is a relevance floor (minimum cosine similarity
+    of the dense vector). RRF fuses ranks, not scores, so on its own it
+    always returns ``limit`` hits, however unrelated. With a floor, in hybrid
+    mode the BM25 prefetch runs *over the dense candidates that passed it*
+    (a nested prefetch), so BM25 only re-ranks articles that are on topic
+    and can't bring back an unrelated one through a shared common word. In
+    dense mode it's passed straight to Qdrant; sparse mode ignores it (BM25
+    scores have no fixed scale). None (default) keeps the plain behaviour.
     """
     if mode not in ("hybrid", "dense", "sparse"):
         raise ValueError(f"unknown search mode {mode!r}: use 'hybrid', 'dense' or 'sparse'")
@@ -229,12 +239,21 @@ def hybrid_search(
         )
 
     if mode == "hybrid":
+        dense_prefetch = models.Prefetch(
+            query=dense_query, using=DENSE_VECTOR, limit=PREFETCH_LIMIT, filter=query_filter,
+            score_threshold=dense_score_threshold,
+        )
+        if dense_score_threshold is None:
+            sparse_prefetch = models.Prefetch(
+                query=sparse_query, using=SPARSE_VECTOR, limit=PREFETCH_LIMIT, filter=query_filter
+            )
+        else:  # BM25 re-ranks only the dense candidates above the floor
+            sparse_prefetch = models.Prefetch(
+                prefetch=[dense_prefetch], query=sparse_query, using=SPARSE_VECTOR, limit=PREFETCH_LIMIT
+            )
         response = client.query_points(
             collection_name=config.COLLECTION,
-            prefetch=[
-                models.Prefetch(query=dense_query, using=DENSE_VECTOR, limit=PREFETCH_LIMIT, filter=query_filter),
-                models.Prefetch(query=sparse_query, using=SPARSE_VECTOR, limit=PREFETCH_LIMIT, filter=query_filter),
-            ],
+            prefetch=[dense_prefetch, sparse_prefetch],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
             limit=limit,
             with_payload=True,
@@ -245,6 +264,7 @@ def hybrid_search(
             query=dense_query if mode == "dense" else sparse_query,
             using=DENSE_VECTOR if mode == "dense" else SPARSE_VECTOR,
             query_filter=query_filter,
+            score_threshold=dense_score_threshold if mode == "dense" else None,
             limit=limit,
             with_payload=True,
         )

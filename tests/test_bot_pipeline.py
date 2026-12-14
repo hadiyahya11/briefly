@@ -352,3 +352,133 @@ def test_open_db_closes_connection_on_exit(db_path):
 
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
+
+
+# --- answer_story_question / record_chat_exchange ---------------------------------------
+
+from briefly.chat import answer as chat_answer  # noqa: E402
+from briefly.llm.schemas import ChatAnswer  # noqa: E402
+
+
+def mapped_story(db_path, setup_conn, message_id=77):
+    seed_digest(setup_conn)
+    story_id = pipeline.find_today_digest(db_path, "ai", NOW, PARIS).stories[0].id
+    pipeline.record_story_messages(db_path, [(42, message_id, story_id)], NOW)
+    return pipeline.lookup_story(db_path, 42, message_id)
+
+
+def test_answer_story_question_opens_its_own_connection_and_answers(db_path, setup_conn, monkeypatch):
+    sent = mapped_story(db_path, setup_conn)
+    monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
+    opened = []
+    real_open = pipeline.open_db
+
+    def spy_open(path):
+        opened.append(path)
+        return real_open(path)
+
+    monkeypatch.setattr(pipeline, "open_db", spy_open)
+    llm = FakeLLM([ChatAnswer(answer="Because.", cited_ids=list(sent.story.article_ids), used_background=False)])
+
+    reply = pipeline.answer_story_question(db_path, "QDRANT", llm, sent, "Why?", NOW)
+
+    assert opened == [db_path]
+    assert reply.answer == "Because."
+    assert reply.cited_ids == sent.story.article_ids
+    assert setup_conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 0
+
+
+def test_answer_story_question_works_from_a_worker_thread(db_path, setup_conn, monkeypatch):
+    """The bot calls it through asyncio.to_thread: the connection must belong to that thread."""
+    sent = mapped_story(db_path, setup_conn)
+    monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
+    llm = FakeLLM([ChatAnswer(answer="Ok.", cited_ids=[], used_background=False)])
+    result = {}
+
+    worker = threading.Thread(
+        target=lambda: result.update(reply=pipeline.answer_story_question(db_path, None, llm, sent, "Why?", NOW))
+    )
+    worker.start()
+    worker.join(5)
+
+    assert result["reply"].answer == "Ok."
+
+
+def test_answer_story_question_llm_error_propagates(db_path, setup_conn, monkeypatch):
+    sent = mapped_story(db_path, setup_conn)
+    monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
+
+    with pytest.raises(LLMError):
+        pipeline.answer_story_question(db_path, None, FakeLLM([LLMError("x")]), sent, "Why?", NOW)
+
+
+def record(db_path, story_id, **overrides):
+    fields = dict(
+        chat_id=42, story_id=story_id, question="Why?", question_message_id=501, answer="Because.",
+        answer_message_ids=[1001, 1002], asked_at=NOW, answered_at=NOW + timedelta(seconds=3),
+    )
+    fields.update(overrides)
+    pipeline.record_chat_exchange(db_path, **fields)
+
+
+def test_record_chat_exchange_saves_both_turns(db_path, setup_conn):
+    sent = mapped_story(db_path, setup_conn)
+
+    record(db_path, sent.story.id)
+
+    turns = db.get_chat_turns(setup_conn, 42, sent.story.id, 10)
+    assert [(t.role, t.text, t.message_id) for t in turns] == [
+        ("user", "Why?", 501), ("assistant", "Because.", 1001),
+    ]
+    assert turns[0].created_at == NOW
+    assert turns[1].created_at == NOW + timedelta(seconds=3)
+
+
+def test_record_chat_exchange_maps_every_answer_part_to_the_story(db_path, setup_conn):
+    sent = mapped_story(db_path, setup_conn)
+
+    record(db_path, sent.story.id)
+
+    for message_id in (1001, 1002):
+        assert pipeline.lookup_story(db_path, 42, message_id).story.id == sent.story.id
+
+
+def test_record_chat_exchange_is_all_or_nothing(db_path, setup_conn, monkeypatch):
+    sent = mapped_story(db_path, setup_conn)
+    real_save = db.save_story_message
+
+    def failing_save(conn, *, message_id, **kwargs):
+        if message_id == 1002:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_save(conn, message_id=message_id, **kwargs)
+
+    monkeypatch.setattr(pipeline.db, "save_story_message", failing_save)
+
+    with pytest.raises(sqlite3.OperationalError):
+        record(db_path, sent.story.id)
+
+    assert setup_conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 0
+    assert pipeline.lookup_story(db_path, 42, 1001) is None
+
+
+def test_record_chat_exchange_without_answer_messages_has_no_assistant_message_id(db_path, setup_conn):
+    sent = mapped_story(db_path, setup_conn)
+
+    record(db_path, sent.story.id, answer_message_ids=[])
+
+    turns = db.get_chat_turns(setup_conn, 42, sent.story.id, 10)
+    assert [t.message_id for t in turns] == [501, None]
+
+
+def test_init_database_adds_chat_turns_to_older_database(tmp_path):
+    path = tmp_path / "old.sqlite"
+    conn = db.connect(path)
+    conn.executescript(db.SCHEMA.split("-- Milestone 4: the conversation")[0])  # the step-1 schema
+    conn.commit()
+    conn.close()
+
+    pipeline.init_database(path)
+
+    with pipeline.open_db(path) as conn:
+        names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "chat_turns" in names

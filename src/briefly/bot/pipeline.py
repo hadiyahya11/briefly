@@ -27,6 +27,7 @@ from qdrant_client import QdrantClient
 
 from briefly import db
 from briefly.bot.format import format_digest_header, format_story
+from briefly.chat import ChatReply, answer_question
 from briefly.digest.digest import build_topic_digest, save_digest
 from briefly.index.store import index_pending
 from briefly.ingest.fetch import ingest_all
@@ -211,7 +212,60 @@ def lookup_story(db_path: Path, chat_id: int, message_id: int) -> db.SentStory |
         return db.get_story_for_message(conn, chat_id, message_id)
 
 
+# --- reply-to-story chat ---------------------------------------------------
+
+
+def answer_story_question(
+    db_path: Path,
+    qdrant: QdrantClient | LockedQdrant,
+    llm: LLMClient,
+    sent: db.SentStory,
+    question: str,
+    now: datetime,
+) -> ChatReply:
+    """``chat.answer_question`` on a connection of this thread (reads only; nothing is saved).
+
+    Raises:
+        LLMError: the call failed (the handler tells the user to try again).
+    """
+    with open_db(db_path) as conn:
+        return answer_question(conn, qdrant, llm, chat_id=sent.chat_id, story=sent, question=question, now=now)
+
+
+def record_chat_exchange(
+    db_path: Path,
+    *,
+    chat_id: int,
+    story_id: int,
+    question: str,
+    question_message_id: int | None,
+    answer: str,
+    answer_message_ids: Sequence[int],
+    asked_at: datetime,
+    answered_at: datetime,
+) -> None:
+    """Save a delivered question/answer pair and map the answer's messages to the story. **Commits.**
+
+    One transaction: the two turns and the ``story_messages`` rows that let a
+    reply to the answer continue the thread are saved together or not at all.
+    """
+    with open_db(db_path) as conn:
+        with conn:
+            db.add_chat_turn(
+                conn, chat_id=chat_id, story_id=story_id, role="user", text=question,
+                created_at=asked_at, message_id=question_message_id,
+            )
+            db.add_chat_turn(
+                conn, chat_id=chat_id, story_id=story_id, role="assistant", text=answer,
+                created_at=answered_at, message_id=answer_message_ids[0] if answer_message_ids else None,
+            )
+            for message_id in answer_message_ids:
+                db.save_story_message(
+                    conn, chat_id=chat_id, message_id=message_id, story_id=story_id, sent_at=answered_at
+                )
+
+
 def init_database(db_path: Path) -> None:
-    """Create any missing tables (``story_messages`` on a pre-M4 database). Safe on every start."""
+    """Create any missing tables (``story_messages``, ``chat_turns`` on an older database). Safe on every start."""
     with open_db(db_path) as conn:
         db.init_db(conn)

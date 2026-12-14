@@ -82,15 +82,22 @@ def seed_clusters(conn, monkeypatch, n_stories=2, topic="ai"):
 
 
 class StubBot:
-    """Records ``send_message`` / ``set_my_commands`` calls; message ids count up from 1000.
+    """Records ``send_message`` / ``set_my_commands`` / ``send_chat_action`` / ``edit_message_text``
+    calls; message ids count up from 1000.
 
     ``fail_for`` maps a chat id to an exception raised for every message to it.
     ``username`` is left unset unless given (like a bot before ``initialize``).
+    ``edit_error`` / ``action_error``: raised by ``edit_message_text`` / ``send_chat_action``.
     """
 
-    def __init__(self, *, username=None, fail_for=None, set_commands_error=None):
+    def __init__(self, *, username=None, fail_for=None, set_commands_error=None, edit_error=None,
+                 action_error=None):
         self.sent = []  # (chat_id, text, kwargs)
         self.messages = []  # what send_message returned, in order
+        self.actions = []  # (chat_id, action)
+        self.edits = []  # (text, kwargs)
+        self.edit_error = edit_error
+        self.action_error = action_error
         self.commands = None
         self._ids = itertools.count(1000)
         self._fail_for = fail_for or {}
@@ -105,6 +112,18 @@ class StubBot:
         self.sent.append((chat_id, text, kwargs))
         self.messages.append(message)
         return message
+
+    async def send_chat_action(self, chat_id=None, action=None, **kwargs):
+        self.actions.append((chat_id, action))
+        if self.action_error is not None:
+            raise self.action_error
+        return True
+
+    async def edit_message_text(self, text=None, **kwargs):
+        self.edits.append((text, kwargs))
+        if self.edit_error is not None:
+            raise self.edit_error
+        return True
 
     async def set_my_commands(self, commands, **kwargs):
         if self._set_commands_error is not None:

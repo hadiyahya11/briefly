@@ -6,6 +6,7 @@ offline with ``Update.de_json``, the LLM is a FakeLLM and clustering is patched.
 """
 import asyncio
 import logging
+import sqlite3
 import threading
 from datetime import time, timedelta
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from telegram import Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler, TypeHandler
 
@@ -21,9 +22,11 @@ from briefly import config, db
 from briefly.bot import app, pipeline
 from briefly.bot.app import STATE_KEY, BotState
 from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
+from briefly.chat import answer as chat_answer
 from briefly.digest.digest import fake_digest_llm
 from briefly.index import store
 from briefly.llm.client import FakeLLM, LLMError
+from briefly.llm.schemas import ChatAnswer
 from bot_helpers import (
     AI,
     NOW,
@@ -100,6 +103,32 @@ def run(coro):
 def story_message_ids(bot, chat_id, db_path):
     """Message ids sent to ``chat_id`` that are recorded as story messages."""
     return [m for m in bot.message_ids(chat_id) if pipeline.lookup_story(db_path, chat_id, m) is not None]
+
+
+@pytest.fixture
+def no_search(monkeypatch):
+    """The archive search finds nothing (no Qdrant, no embedding model)."""
+    calls = []
+
+    def fake_search(client, query, **kwargs):
+        calls.append(query)
+        return []
+
+    monkeypatch.setattr(chat_answer, "hybrid_search", fake_search)
+    return calls
+
+
+def map_story(state, seed_conn, message_id=77, chat_id=CHAT):
+    """Seed today's AI digest and record ``message_id`` as its first story's message; return the story id."""
+    if pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS) is None:
+        seed_digest(seed_conn)
+    story_id = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories[0].id
+    pipeline.record_story_messages(state.db_path, [(chat_id, message_id, story_id)], NOW)
+    return story_id
+
+
+def chat_reply(answer="The answer.", cited=(), used_background=False):
+    return ChatAnswer(answer=answer, cited_ids=list(cited), used_background=used_background)
 
 
 # --- addressed_command ------------------------------------------------------------------
@@ -362,34 +391,37 @@ def test_digest_waits_for_running_build_and_says_so(state, ai_clusters):
 # --- text messages and unknown commands --------------------------------------------------
 
 
-def test_reply_to_story_message_gets_coming_soon(state, seed_conn):
-    seed_digest(seed_conn)
-    story_id = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories[0].id
-    pipeline.record_story_messages(state.db_path, [(CHAT, 77, story_id)], NOW)
+def test_reply_to_story_message_triggers_the_chat(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("It matters because.")])
     bot = StubBot()
 
     run(app.text_message(make_update(bot, "why?", reply_to=77), make_context(bot, state)))
 
-    assert bot.texts() == [app.STORY_CHAT_SOON]
+    assert state.chat_llm.call_count == 1
+    assert bot.texts() == ["It matters because."]
+    assert pipeline.lookup_story(state.db_path, CHAT, bot.message_ids(CHAT)[-1]).story.id == story_id
 
 
-def test_reply_to_other_message_gets_hint(state):
+def test_reply_to_other_message_gets_not_a_story(state):
     bot = StubBot()
 
     run(app.text_message(make_update(bot, "why?", reply_to=12), make_context(bot, state)))
 
-    assert bot.texts() == [app.TEXT_HINT]
+    assert bot.texts() == [app.NOT_A_STORY]
 
 
-def test_reply_to_story_message_of_another_chat_gets_hint(state, seed_conn):
+def test_reply_to_story_message_of_another_chat_gets_not_a_story(state, seed_conn):
     seed_digest(seed_conn)
     story_id = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories[0].id
     pipeline.record_story_messages(state.db_path, [(7, 77, story_id)], NOW)
+    state.chat_llm = FakeLLM()
     bot = StubBot()
 
     run(app.text_message(make_update(bot, "why?", reply_to=77), make_context(bot, state)))
 
-    assert bot.texts() == [app.TEXT_HINT]
+    assert bot.texts() == [app.NOT_A_STORY]
+    assert state.chat_llm.call_count == 0
 
 
 def test_plain_text_gets_hint(state):
@@ -883,3 +915,518 @@ def test_redacting_formatter_without_secret_leaves_text_alone():
     formatter = app.RedactingFormatter("%(message)s", None)
 
     assert format_record(formatter, "plain 123:abc") == "plain 123:abc"
+
+
+# --- reply-to-story chat (M4 step 2) ---------------------------------------------------------
+
+
+class Clock:
+    """A settable clock for ``BotState.clock``."""
+
+    def __init__(self, now=NOW):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def clock(state):
+    state.clock = Clock()
+    return state.clock
+
+
+def ask(bot, state, text="Why does it matter?", *, reply_to=77, update_id=1):
+    run(app.text_message(make_update(bot, text, reply_to=reply_to, update_id=update_id), make_context(bot, state)))
+
+
+def chat_turns(seed_conn, story_id, chat_id=CHAT):
+    return [(t.role, t.text, t.message_id) for t in db.get_chat_turns(seed_conn, chat_id, story_id, 50)]
+
+
+def test_chat_answer_sent_as_html_reply_to_the_question(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("A <b> & answer.")])
+    bot = StubBot()
+
+    ask(bot, state, update_id=1)
+
+    ((chat_id, text, kwargs),) = bot.sent
+    assert chat_id == CHAT
+    assert text == "A &lt;b&gt; &amp; answer."
+    assert kwargs["parse_mode"] == ParseMode.HTML
+    assert kwargs["link_preview_options"].is_disabled
+    assert kwargs["reply_parameters"].message_id == 501  # the question's message id
+    assert kwargs["reply_parameters"].allow_sending_without_reply is True
+
+
+def test_chat_answer_includes_source_links_of_cited_articles(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    story = pipeline.lookup_story(state.db_path, CHAT, 77).story
+    state.chat_llm = FakeLLM([chat_reply("Answer.", cited=story.article_ids)])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    text = bot.texts()[0]
+    assert "<i>Sources:</i>" in text
+    assert text.count("<a href=") == 2  # BBC and Verge
+    assert story_id == story.id
+
+
+def test_chat_records_question_and_answer_turns(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("Plain & simple.")])
+    bot = StubBot()
+
+    ask(bot, state, "  Why?  ", update_id=1)
+
+    answer_id = bot.message_ids(CHAT)[0]
+    assert chat_turns(seed_conn, story_id) == [("user", "Why?", 501), ("assistant", "Plain & simple.", answer_id)]
+
+
+def test_chat_answer_message_is_mapped_to_the_story(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert pipeline.lookup_story(state.db_path, CHAT, bot.message_ids(CHAT)[0]).story.id == story_id
+
+
+def test_chat_shows_typing_while_answering(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert bot.actions and all(a == (CHAT, ChatAction.TYPING) for a in bot.actions)
+
+
+def test_chat_typing_failure_does_not_break_the_answer(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("Still here.")])
+    bot = StubBot(action_error=TelegramError("action refused"))
+
+    ask(bot, state)
+
+    assert bot.texts() == ["Still here."]
+
+
+def test_chat_follow_up_reply_to_the_answer_uses_the_history(state, seed_conn, no_search, clock):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("NASA built it."), chat_reply("It cost $10bn.")])
+    bot = StubBot()
+    ask(bot, state, "Who built it?", update_id=1)
+    answer_id = bot.message_ids(CHAT)[0]
+    clock.advance(config.CHAT_COOLDOWN_SECONDS)
+
+    ask(bot, state, "And the cost?", reply_to=answer_id, update_id=2)
+
+    second_prompt = state.chat_llm.calls[1].prompt
+    assert '<turn role="user">Who built it?</turn>\n<turn role="assistant">NASA built it.</turn>' in second_prompt
+    assert second_prompt.endswith("<question>And the cost?</question>\n")
+    assert bot.texts() == ["NASA built it.", "It cost $10bn."]
+    assert [t[0] for t in chat_turns(seed_conn, story_id)] == ["user", "assistant", "user", "assistant"]
+
+
+@pytest.mark.parametrize("text", ["   ", "\n\t"])
+def test_chat_empty_question_is_refused_without_llm_or_cooldown(state, seed_conn, no_search, text):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    ask(bot, state, text)
+
+    assert bot.texts() == [app.EMPTY_QUESTION]
+    assert state.chat_llm.call_count == 0
+    assert CHAT not in state.last_question_at
+
+
+def test_chat_too_long_question_is_refused(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    ask(bot, state, "x" * (config.CHAT_MAX_QUESTION_CHARS + 1))
+
+    assert bot.texts() == [app.QUESTION_TOO_LONG]
+    assert str(config.CHAT_MAX_QUESTION_CHARS) in app.QUESTION_TOO_LONG
+    assert state.chat_llm.call_count == 0
+    assert CHAT not in state.last_question_at
+
+
+def test_chat_question_at_the_length_limit_is_answered(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = StubBot()
+
+    ask(bot, state, "x" * config.CHAT_MAX_QUESTION_CHARS)
+
+    assert state.chat_llm.call_count == 1
+
+
+def test_chat_second_question_within_cooldown_is_refused(state, seed_conn, no_search, clock):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("First.")])
+    bot = StubBot()
+    ask(bot, state, update_id=1)
+    clock.advance(3.5)
+
+    ask(bot, state, update_id=2)
+
+    assert bot.texts() == ["First.", f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in 7 s."]
+    assert state.chat_llm.call_count == 1
+
+
+def test_chat_refused_question_does_not_restart_the_cooldown(state, seed_conn, no_search, clock):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("First."), chat_reply("Third.")])
+    bot = StubBot()
+    ask(bot, state, update_id=1)
+    clock.advance(config.CHAT_COOLDOWN_SECONDS - 1)
+    ask(bot, state, update_id=2)  # refused
+    clock.advance(1)
+
+    ask(bot, state, update_id=3)
+
+    assert bot.texts()[-1] == "Third."
+
+
+def test_chat_cooldown_is_per_chat(state, seed_conn, no_search):
+    state.allowed_chat_ids = frozenset({CHAT, 43})
+    map_story(state, seed_conn)
+    map_story(state, seed_conn, chat_id=43)
+    state.chat_llm = FakeLLM([chat_reply("A."), chat_reply("B.")])
+    bot = StubBot()
+    ask(bot, state, update_id=1)
+
+    run(app.text_message(make_update(bot, "q", chat_id=43, reply_to=77, update_id=2), make_context(bot, state)))
+
+    assert bot.texts(43) == ["B."]
+
+
+@pytest.mark.parametrize(
+    "elapsed, expected",
+    [(None, 0.0), (0, 10.0), (3.5, 6.5), (9.999, 0.001), (10, 0.0), (60, 0.0)],
+)
+def test_cooldown_left(state, monkeypatch, elapsed, expected):
+    monkeypatch.setattr(config, "CHAT_COOLDOWN_SECONDS", 10)
+    if elapsed is not None:
+        state.last_question_at[CHAT] = NOW
+
+    left = app.cooldown_left(state, CHAT, NOW + timedelta(seconds=elapsed or 0))
+
+    assert left == pytest.approx(expected)
+
+
+def test_cooldown_left_other_chat_is_free(state):
+    state.last_question_at[CHAT] = NOW
+
+    assert app.cooldown_left(state, 43, NOW) == 0.0
+
+
+def test_chat_lock_serialises_questions_of_one_chat(state, seed_conn, no_search, monkeypatch):
+    """A second question waits for the first answer, then sees it in its history."""
+    monkeypatch.setattr(config, "CHAT_COOLDOWN_SECONDS", 0)
+    map_story(state, seed_conn)
+    started, release = threading.Event(), threading.Event()
+    answers = iter(["First answer.", "Second answer."])
+
+    def responder(prompt, schema, system):
+        started.set()
+        release.wait(5)
+        return chat_reply(next(answers))
+
+    state.chat_llm = FakeLLM(responder)
+    bot = StubBot()
+
+    async def scenario():
+        first = asyncio.create_task(app.text_message(make_update(bot, "One?", reply_to=77, update_id=1),
+                                                     make_context(bot, state)))
+        await asyncio.to_thread(started.wait, 5)
+        second = asyncio.create_task(app.text_message(make_update(bot, "Two?", reply_to=77, update_id=2),
+                                                      make_context(bot, state)))
+        for _ in range(20):
+            await REAL_SLEEP(0)
+        calls_while_first_runs = state.chat_llm.call_count
+        release.set()
+        await asyncio.gather(first, second)
+        return calls_while_first_runs
+
+    calls_while_first_runs = run(scenario())
+
+    assert calls_while_first_runs == 1
+    assert bot.texts() == ["First answer.", "Second answer."]
+    assert '<turn role="assistant">First answer.</turn>' in state.chat_llm.calls[1].prompt
+
+
+def test_chat_llm_error_says_unavailable_and_records_nothing(state, seed_conn, no_search, caplog):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([LLMError("all models failed: 503 secret detail")])
+    bot = StubBot()
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        ask(bot, state)
+
+    assert bot.texts() == [app.CHAT_UNAVAILABLE]
+    assert chat_turns(seed_conn, story_id) == []
+    assert pipeline.lookup_story(state.db_path, CHAT, bot.message_ids(CHAT)[0]) is None
+    assert "answer failed" in caplog.text
+
+
+def test_chat_record_failure_after_send_is_logged_not_shown(state, seed_conn, no_search, monkeypatch, caplog):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply("Delivered.")])
+
+    def broken_record(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app.pipeline, "record_chat_exchange", broken_record)
+    bot = StubBot()
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        ask(bot, state)
+
+    assert bot.texts() == ["Delivered."]
+    assert "could not record the exchange" in caplog.text
+
+
+def test_chat_partial_send_failure_records_the_delivered_part(state, seed_conn, no_search, monkeypatch):
+    story_id = map_story(state, seed_conn)
+    monkeypatch.setattr(config, "TELEGRAM_MAX_MESSAGE_CHARS", 60)
+    long_answer = "\n\n".join(f"Paragraph {i} has a few words in it." for i in range(4))
+    state.chat_llm = FakeLLM([chat_reply(long_answer)])
+    bot = FlakyBot([None, TelegramError("Forbidden")])
+
+    with pytest.raises(TelegramError):
+        ask(bot, state)
+
+    (part1,) = bot.message_ids(CHAT)
+    assert chat_turns(seed_conn, story_id) == [("user", "Why does it matter?", 501), ("assistant", long_answer, part1)]
+    assert pipeline.lookup_story(state.db_path, CHAT, part1).story.id == story_id
+
+
+def test_chat_send_failure_before_any_part_records_nothing(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = FlakyBot([TelegramError("Forbidden")])
+
+    with pytest.raises(TelegramError):
+        ask(bot, state)
+
+    assert chat_turns(seed_conn, story_id) == []
+
+
+def test_chat_uses_chat_llm_when_set(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.llm = FakeLLM()
+    state.chat_llm = FakeLLM([chat_reply("From chat client.")])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert bot.texts() == ["From chat client."]
+    assert state.llm.call_count == 0
+
+
+def test_chat_falls_back_to_digest_llm_without_chat_llm(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = None
+    state.llm = FakeLLM([chat_reply("From digest client.")])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert bot.texts() == ["From digest client."]
+
+
+def test_chat_question_and_headline_are_the_background_query(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+
+    ask(StubBot(), state, "What next?")
+
+    assert no_search == ["Headline 1\nWhat next?"]
+
+
+# --- handler registration and chat LLM wiring -------------------------------------------------
+
+
+def text_handler(application):
+    (handler,) = [h for h in application.handlers[0] if getattr(h, "callback", None) is app.text_message]
+    return handler
+
+
+def edited_update(bot, text="why?"):
+    message = {"message_id": 9, "date": 0, "edit_date": 1, "chat": {"id": CHAT, "type": "private"},
+               "from": {"id": CHAT, "is_bot": False, "first_name": "Ann"}, "text": text,
+               "reply_to_message": {"message_id": 77, "date": 0, "chat": {"id": CHAT, "type": "private"}}}
+    return Update.de_json({"update_id": 3, "edited_message": message}, bot)
+
+
+def test_text_handler_is_non_blocking_and_matches_new_messages(tmp_path):
+    handler = text_handler(build(tmp_path / "x.sqlite", with_jobs=False))
+
+    assert handler.block is False
+    assert handler.check_update(make_update(StubBot(), "why?", reply_to=77))
+
+
+def test_text_handler_ignores_edited_messages(tmp_path):
+    handler = text_handler(build(tmp_path / "x.sqlite", with_jobs=False))
+
+    assert not handler.check_update(edited_update(StubBot()))
+
+
+def test_text_handler_ignores_commands(tmp_path):
+    handler = text_handler(build(tmp_path / "x.sqlite", with_jobs=False))
+
+    assert not handler.check_update(make_update(StubBot(), "/digest"))
+
+
+def test_build_application_chat_llm_factory_defaults_to_the_given_llm_factory(tmp_path):
+    state = build(tmp_path / "x.sqlite", with_jobs=False).bot_data[STATE_KEY]
+
+    assert state.chat_llm_factory is never_called
+    assert state.chat_llm is None
+
+
+def test_build_application_default_chat_llm_factory_is_the_chat_gemini_client(tmp_path):
+    application = app.build_application(
+        TOKEN, allowed_chat_ids=[1], db_path=tmp_path / "x.sqlite", topics=[AI],
+        qdrant_factory=never_called, with_jobs=False,
+    )
+
+    assert application.bot_data[STATE_KEY].chat_llm_factory is app.chat_gemini_client
+
+
+def test_build_application_explicit_chat_llm_factory_is_kept(tmp_path):
+    chat_factory = lambda: FakeLLM(model="chat")  # noqa: E731
+
+    state = build(tmp_path / "x.sqlite", with_jobs=False, chat_llm_factory=chat_factory).bot_data[STATE_KEY]
+
+    assert state.chat_llm_factory is chat_factory
+
+
+def test_post_init_creates_the_chat_llm(state):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    state.llm_factory = lambda: FakeLLM(model="digest")
+    state.chat_llm_factory = lambda: FakeLLM(model="chat")
+
+    try:
+        run(app.post_init(lifecycle_app(state, StubBot())))
+        assert state.llm.model == "digest"
+        assert state.chat_llm.model == "chat"
+    finally:
+        spy.real.close()
+
+
+def test_post_init_without_chat_factory_shares_the_digest_llm(state):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    state.chat_llm_factory = None
+
+    try:
+        run(app.post_init(lifecycle_app(state, StubBot())))
+        assert state.chat_llm is state.llm
+    finally:
+        spy.real.close()
+
+
+# --- /digest progress note and model log -------------------------------------------------
+
+
+class EditSignalBot(StubBot):
+    """Sets ``edited`` when the progress note is edited (the slow build waits for it)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.edited = threading.Event()
+
+    async def edit_message_text(self, text=None, **kwargs):
+        self.edited.set()
+        return await super().edit_message_text(text, **kwargs)
+
+
+def slow_build(monkeypatch, bot):
+    """Make build_today_digest wait (up to 5 s) until the bot's note was edited."""
+    real = pipeline.build_today_digest
+
+    def slow(*args):
+        bot.edited.wait(5)
+        return real(*args)
+
+    monkeypatch.setattr(app.pipeline, "build_today_digest", slow)
+
+
+def test_slow_build_edits_the_building_note_once(state, ai_clusters, monkeypatch):
+    monkeypatch.setattr(config, "DIGEST_PROGRESS_NOTE_SECONDS", 0.05)
+    bot = EditSignalBot()
+    slow_build(monkeypatch, bot)
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    ((text, kwargs),) = bot.edits
+    assert text == "Gemini is busy right now, still working on the AI & Tech digest…"
+    note = bot.messages[0]
+    assert kwargs == {"chat_id": CHAT, "message_id": note.message_id}
+    assert note.text == "Building today's AI & Tech digest…"
+    assert "Top 2 stories" in bot.texts()[1]
+
+
+def test_fast_build_does_not_edit_the_note(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    assert bot.edits == []
+    assert "Top 2 stories" in bot.texts()[1]
+
+
+def test_failing_note_edit_does_not_break_delivery(state, ai_clusters, monkeypatch, caplog):
+    monkeypatch.setattr(config, "DIGEST_PROGRESS_NOTE_SECONDS", 0.05)
+    bot = EditSignalBot(edit_error=TelegramError("message to edit not found"))
+    slow_build(monkeypatch, bot)
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    assert len(bot.edits) == 1
+    assert len(bot.texts()) == 4  # note, header, 2 stories
+    assert "could not edit the progress note" in caplog.text
+
+
+def test_daily_job_build_has_no_progress_note(state, ai_clusters, monkeypatch):
+    monkeypatch.setattr(config, "DIGEST_PROGRESS_NOTE_SECONDS", 0)
+    bot = StubBot()
+
+    run(app.deliver_topic(bot, state, AI, [CHAT]))
+
+    assert bot.edits == []
+
+
+def test_progress_note_does_not_cancel_the_build(monkeypatch):
+    monkeypatch.setattr(config, "DIGEST_PROGRESS_NOTE_SECONDS", 0.01)
+    bot = StubBot()
+    note = SimpleNamespace(chat_id=CHAT, message_id=5)
+
+    async def scenario():
+        build = asyncio.ensure_future(asyncio.to_thread(lambda: threading.Event().wait(0.1) or "built"))
+        await app.progress_note(bot, note, build, "Science")
+        return await build
+
+    assert run(scenario()) == "built"
+    assert len(bot.edits) == 1
+
+
+def test_deliver_topic_logs_the_model_of_a_new_build(state, ai_clusters, caplog):
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(app.deliver_topic(StubBot(), state, AI, [CHAT]))
+
+    assert "built by model fake-echo" in caplog.text

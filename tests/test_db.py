@@ -814,3 +814,129 @@ def test_deleting_digest_cascades_to_story_messages(conn):
 
     assert conn.execute("SELECT COUNT(*) FROM story_messages").fetchone()[0] == 0
     assert db.get_story_for_message(conn, 42, 7) is None
+
+
+# --- chat_turns (Milestone 4 step 2) ------------------------------------------------
+
+
+def turn(conn, story_id, role="user", text="q", *, chat_id=42, message_id=None, created_at=PUBLISHED):
+    return db.add_chat_turn(conn, chat_id=chat_id, story_id=story_id, role=role, text=text,
+                            created_at=created_at, message_id=message_id)
+
+
+def test_init_db_creates_chat_turns_table(conn):
+    row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_turns'").fetchone()
+
+    assert row is not None
+
+
+def test_add_chat_turn_round_trip(conn):
+    _, story_id, _ = story_with_message(conn)
+    paris_time = datetime(2026, 12, 14, 9, 0, tzinfo=PARIS)
+
+    turn_id = turn(conn, story_id, "assistant", "An answer.", message_id=1001, created_at=paris_time)
+
+    assert isinstance(turn_id, int)
+    (only,) = db.get_chat_turns(conn, 42, story_id, 10)
+    assert only == db.ChatTurn(role="assistant", text="An answer.", created_at=paris_time, message_id=1001)
+    assert only.created_at.utcoffset() == timedelta(0)  # stored and read back as UTC
+
+
+@pytest.mark.parametrize("role", ["system", "User", "", "bot"])
+def test_add_chat_turn_rejects_unknown_role(conn, role):
+    _, story_id, _ = story_with_message(conn)
+
+    with pytest.raises(ValueError, match="role"):
+        turn(conn, story_id, role)
+    assert conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 0
+
+
+def test_add_chat_turn_unknown_story_rejected(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        turn(conn, 999)
+
+
+def test_add_chat_turn_rejects_naive_datetime(conn):
+    _, story_id, _ = story_with_message(conn)
+
+    with pytest.raises(ValueError):
+        turn(conn, story_id, created_at=datetime(2026, 1, 1))
+
+
+def test_add_chat_turn_does_not_commit(tmp_path):
+    path = tmp_path / "t.sqlite"
+    conn = db.connect(path)
+    db.init_db(conn)
+    _, story_id, _ = story_with_message(conn)
+    turn(conn, story_id)
+    other = db.connect(path)
+    try:
+        assert db.get_chat_turns(other, 42, story_id, 10) == []
+    finally:
+        other.close()
+        conn.close()
+
+
+def test_get_chat_turns_returns_latest_n_oldest_first(conn):
+    _, story_id, _ = story_with_message(conn)
+    for i in range(5):
+        turn(conn, story_id, "user" if i % 2 == 0 else "assistant", f"t{i}")
+
+    turns = db.get_chat_turns(conn, 42, story_id, 3)
+
+    assert [t.text for t in turns] == ["t2", "t3", "t4"]
+    assert [t.role for t in turns] == ["user", "assistant", "user"]
+
+
+def test_get_chat_turns_orders_by_insertion_not_timestamp(conn):
+    """A question and its answer share a second; insertion order is the reading order."""
+    _, story_id, _ = story_with_message(conn)
+    turn(conn, story_id, "user", "question", created_at=PUBLISHED + timedelta(seconds=5))
+    turn(conn, story_id, "assistant", "answer", created_at=PUBLISHED)
+
+    assert [t.text for t in db.get_chat_turns(conn, 42, story_id, 10)] == ["question", "answer"]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_get_chat_turns_non_positive_limit_is_empty(conn, limit):
+    _, story_id, _ = story_with_message(conn)
+    turn(conn, story_id)
+
+    assert db.get_chat_turns(conn, 42, story_id, limit) == []
+
+
+def test_get_chat_turns_scoped_by_chat_and_story(conn):
+    _, story_id, _ = story_with_message(conn)
+    other_story = new_story(conn, new_digest(conn), headline="other")
+    turn(conn, story_id, text="mine", chat_id=42)
+    turn(conn, story_id, text="other chat", chat_id=43)
+    turn(conn, other_story, text="other story", chat_id=42)
+
+    assert [t.text for t in db.get_chat_turns(conn, 42, story_id, 10)] == ["mine"]
+    assert [t.text for t in db.get_chat_turns(conn, 43, story_id, 10)] == ["other chat"]
+    assert [t.text for t in db.get_chat_turns(conn, 42, other_story, 10)] == ["other story"]
+
+
+def test_deleting_digest_cascades_to_chat_turns(conn):
+    digest_id, story_id, _ = story_with_message(conn)
+    turn(conn, story_id, "user", "q")
+    turn(conn, story_id, "assistant", "a")
+    conn.commit()
+
+    with conn:
+        conn.execute("DELETE FROM digests WHERE id = ?", (digest_id,))
+
+    assert conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 0
+
+
+def test_answer_message_mapped_like_a_story_message_resolves_to_the_same_story(conn):
+    """The bot maps its chat answers in story_messages: a reply to an answer finds the story."""
+    _, story_id, (a, b, c) = story_with_message(conn, chat_id=42, message_id=7)
+    db.save_story_message(conn, chat_id=42, message_id=1001, story_id=story_id, sent_at=PUBLISHED)
+    db.save_story_message(conn, chat_id=42, message_id=1002, story_id=story_id, sent_at=PUBLISHED)
+
+    original = db.get_story_for_message(conn, 42, 7)
+    for answer_message in (1001, 1002):
+        found = db.get_story_for_message(conn, 42, answer_message)
+        assert found.story == original.story
+        assert (found.topic, found.digest_id) == (original.topic, original.digest_id)

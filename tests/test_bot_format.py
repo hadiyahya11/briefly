@@ -8,6 +8,7 @@ from briefly import config
 from briefly.bot.format import (
     ELLIPSIS,
     REPLY_HINT,
+    format_chat_answer,
     format_digest_header,
     format_story,
     source_links,
@@ -444,3 +445,83 @@ def test_split_message_tiny_limits_terminate_and_fit(limit):
 
     assert all(0 < len(c) <= limit for c in chunks)
     assert squash("".join(chunks)) == squash(re.sub(r"<[^>]+>", "", text))
+
+
+# --- format_chat_answer ------------------------------------------------------
+
+
+def test_format_chat_answer_escapes_html():
+    text = format_chat_answer('Use <b>x</b> & "y" > z', [])
+
+    assert text == 'Use &lt;b&gt;x&lt;/b&gt; &amp; "y" &gt; z'
+
+
+def test_format_chat_answer_keeps_paragraphs_and_collapses_blank_lines():
+    text = format_chat_answer("First para.\n\n\n\nSecond para.\n  \n\t\nThird.", [])
+
+    assert text == "First para.\n\nSecond para.\n\nThird."
+
+
+def test_format_chat_answer_keeps_single_line_breaks_inside_a_paragraph():
+    assert format_chat_answer("line one\nline two", []) == "line one\nline two"
+
+
+def test_format_chat_answer_strips_paragraph_whitespace():
+    assert format_chat_answer("\n\n  Only one.  \n\n", []) == "Only one."
+
+
+def test_format_chat_answer_sources_line_one_link_per_outlet_in_citation_order():
+    cited = [article(3, "Verge"), article(1, "BBC"), article(4, "Verge")]
+
+    text = format_chat_answer("Answer.", cited)
+
+    body, sources = text.split("\n\n")
+    assert body == "Answer."
+    assert sources.startswith("<i>Sources:</i> ")
+    assert hrefs(sources) == ["https://verge.example/3", "https://bbc.example/1"]
+    assert " · " in sources
+
+
+def test_format_chat_answer_without_citations_has_no_sources_line():
+    assert "Sources" not in format_chat_answer("The articles don't say.", [])
+
+
+def test_format_chat_answer_only_unlinkable_citations_has_no_sources_line():
+    text = format_chat_answer("Answer.", [article(1, "BBC", url="javascript:alert(1)"), article(2, "X", url="ftp://x")])
+
+    assert text == "Answer."
+
+
+def test_format_chat_answer_escapes_source_name_and_url():
+    text = format_chat_answer("A.", [article(1, "A&B <News>", url='https://x.example/?a=1&b="2"')])
+
+    assert "A&amp;B &lt;News&gt;" in text
+    assert "<News>" not in text
+    assert 'href="https://x.example/?a=1&amp;b=&quot;2&quot;"' in text
+
+
+def test_format_chat_answer_caps_answer_before_escaping():
+    text = format_chat_answer("&" * 50 + " tail words here", [], max_chars=30)
+
+    assert text.endswith(ELLIPSIS)
+    assert text.count("&amp;") <= 30
+    assert not re.search(r"&(?!amp;)", text)  # no entity cut in half
+
+
+def test_format_chat_answer_default_cap_is_config():
+    text = format_chat_answer("word " * 2000, [])
+
+    assert len(text) <= config.CHAT_MAX_ANSWER_CHARS
+    assert text.endswith(ELLIPSIS)
+
+
+def test_format_chat_answer_long_answer_with_sources_splits_into_valid_messages():
+    paragraphs = "\n\n".join("<tag> & " * 60 for _ in range(10))
+    text = format_chat_answer(paragraphs, [article(1, "BBC")], max_chars=10_000)
+
+    chunks = split_message(text, 1000)
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert len(chunk) <= 1000
+        assert_balanced(chunk)
+        assert_no_split_entity(chunk)

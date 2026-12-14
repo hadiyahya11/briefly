@@ -1,4 +1,4 @@
-"""SQLite storage: articles, digests and the Telegram messages that show their stories.
+"""SQLite storage: articles, digests, the Telegram messages that show their stories, and chats about them.
 
 Design notes:
 
@@ -29,6 +29,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
+from typing import Literal
 
 from briefly import config
 
@@ -81,9 +82,11 @@ CREATE TABLE IF NOT EXISTS digest_story_articles (
     PRIMARY KEY (story_id, article_id)
 );
 
--- Milestone 4: which Telegram message shows which story, so a reply to a
--- story message can be answered from that story's articles. Message ids are
--- only unique within a chat, hence the composite key.
+-- Milestone 4: which Telegram message belongs to which story, so a reply to
+-- it can be answered from that story's articles: the digest's story messages
+-- and the bot's chat answers about the story (so a reply to an answer
+-- continues the same thread). Message ids are only unique within a chat,
+-- hence the composite key.
 CREATE TABLE IF NOT EXISTS story_messages (
     chat_id     INTEGER NOT NULL,
     message_id  INTEGER NOT NULL,
@@ -92,6 +95,21 @@ CREATE TABLE IF NOT EXISTS story_messages (
     PRIMARY KEY (chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_story_messages_story ON story_messages (story_id);
+
+-- Milestone 4: the conversation about a story in a chat (questions and the
+-- bot's answers), sent back to the LLM as history for follow-up questions.
+-- message_id is the Telegram message of the turn (the first part of a split
+-- answer), kept for debugging; replies are mapped through story_messages.
+CREATE TABLE IF NOT EXISTS chat_turns (
+    id          INTEGER PRIMARY KEY,
+    chat_id     INTEGER NOT NULL,
+    story_id    INTEGER NOT NULL REFERENCES digest_stories (id) ON DELETE CASCADE,
+    role        TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
+    text        TEXT    NOT NULL,
+    message_id  INTEGER,
+    created_at  TEXT    NOT NULL             -- ISO-8601 UTC
+);
+CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_story ON chat_turns (chat_id, story_id, id);
 """
 
 
@@ -468,11 +486,13 @@ class SentStory:
 def save_story_message(
     conn: sqlite3.Connection, *, chat_id: int, message_id: int, story_id: int, sent_at: datetime
 ) -> None:
-    """Record that ``message_id`` in ``chat_id`` shows ``story_id``. Doesn't commit.
+    """Record that ``message_id`` in ``chat_id`` belongs to ``story_id``. Doesn't commit.
 
-    A long story split over several messages is recorded once per message, so
-    replying to any part works. ``INSERT OR REPLACE``: message ids are unique
-    within a chat, so a repeat can only be the same message recorded again.
+    Used for the digest's story messages and for the bot's chat answers about
+    a story, so a reply to either maps back to the story. A long message split
+    in several parts is recorded once per part, so replying to any part works.
+    ``INSERT OR REPLACE``: message ids are unique within a chat, so a repeat
+    can only be the same message recorded again.
     """
     conn.execute(
         "INSERT OR REPLACE INTO story_messages (chat_id, message_id, story_id, sent_at) VALUES (?, ?, ?, ?)",
@@ -507,3 +527,74 @@ def get_story_for_message(conn: sqlite3.Connection, chat_id: int, message_id: in
         digest_created_at=datetime.fromisoformat(row["created_at"]),
         story=story,
     )
+
+
+# --- chat about a story (Milestone 4) --------------------------------------
+
+ChatRole = Literal["user", "assistant"]
+
+
+@dataclass(frozen=True)
+class ChatTurn:
+    """One message of the conversation about a story: the user's question or the bot's answer."""
+
+    role: ChatRole
+    text: str
+    created_at: datetime
+    message_id: int | None = None
+
+
+def add_chat_turn(
+    conn: sqlite3.Connection,
+    *,
+    chat_id: int,
+    story_id: int,
+    role: ChatRole,
+    text: str,
+    created_at: datetime,
+    message_id: int | None = None,
+) -> int:
+    """Append one turn to the conversation about ``story_id`` in ``chat_id``; return its id. Doesn't commit.
+
+    The bot records the question and the answer together, only after the
+    answer was sent, so a failed answer leaves no dangling question that
+    would show up as history next time.
+    """
+    if role not in ("user", "assistant"):
+        raise ValueError(f"unknown chat role {role!r}: use 'user' or 'assistant'")
+    cursor = conn.execute(
+        """
+        INSERT INTO chat_turns (chat_id, story_id, role, text, message_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (chat_id, story_id, role, text, message_id, to_utc_iso(created_at)),
+    )
+    return cursor.lastrowid
+
+
+def get_chat_turns(conn: sqlite3.Connection, chat_id: int, story_id: int, limit: int) -> list[ChatTurn]:
+    """The latest ``limit`` turns about ``story_id`` in ``chat_id``, oldest first.
+
+    Selected newest-first (so ``LIMIT`` keeps the most recent ones), then
+    reversed into reading order for the prompt. Ordered by ``id`` rather than
+    ``created_at``: a question and its answer are saved in the same second.
+    """
+    if limit <= 0:
+        return []
+    rows = conn.execute(
+        """
+        SELECT role, text, created_at, message_id FROM chat_turns
+        WHERE chat_id = ? AND story_id = ?
+        ORDER BY id DESC LIMIT ?
+        """,
+        (chat_id, story_id, limit),
+    ).fetchall()
+    return [
+        ChatTurn(
+            role=row["role"],
+            text=row["text"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            message_id=row["message_id"],
+        )
+        for row in reversed(rows)
+    ]

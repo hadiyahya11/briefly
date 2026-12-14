@@ -923,3 +923,143 @@ def test_story_summary_required_fields_in_json_schema():
     assert {"story_n", "headline", "summary", "source_ids"} <= required
     assert "agreements" not in required
 
+
+
+# --- config defaults: fallback order and retries (M4 step 2) ---------------------------
+
+
+def test_fallback_models_from_config_in_order(monkeypatch):
+    monkeypatch.setattr(config, "GEMINI_API_KEY", None)
+
+    client = GeminiClient(sdk_client=stub_sdk([]))
+
+    assert client.models == (config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS)
+    assert client.models[:2] == ("gemini-3.5-flash", "gemini-3.5-flash-lite")
+
+
+def test_default_max_retries_is_config_two():
+    assert config.LLM_MAX_RETRIES == 2
+    clock = FakeClock()
+    client = GeminiClient(model="m1", fallbacks=("m2",), sleep=clock.sleep, clock=clock, jitter=0.0,
+                          sdk_client=stub_sdk([api_error(503)] * 3 + [ok()], clock))
+
+    generate(client)
+
+    assert client._client.models.models_called == ["m1", "m1", "m1", "m2"]  # 3 attempts, then fallback
+    assert clock.sleeps == [2.0, 4.0]
+    assert client.last_model == "m2"
+
+
+# --- chat_gemini_client ------------------------------------------------------------------
+
+
+def test_chat_gemini_client_uses_chat_settings(monkeypatch):
+    from briefly.bot import app
+
+    created = {}
+    monkeypatch.setattr(config, "GEMINI_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: created.update(kwargs) or stub_sdk([]))
+
+    client = app.chat_gemini_client()
+
+    assert isinstance(client, GeminiClient)
+    assert client.max_retries == config.CHAT_LLM_MAX_RETRIES == 1
+    assert client.max_total_seconds == config.CHAT_LLM_MAX_TOTAL_SECONDS == 60
+    assert created["http_options"].timeout == config.CHAT_LLM_TIMEOUT_SECONDS * 1000 == 20_000
+    assert client.models == (config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS)
+
+
+def test_chat_settings_give_up_sooner_than_the_digest_client():
+    assert config.CHAT_LLM_MAX_RETRIES < config.LLM_MAX_RETRIES
+    assert config.CHAT_LLM_TIMEOUT_SECONDS < config.LLM_TIMEOUT_SECONDS
+    assert config.CHAT_LLM_MAX_TOTAL_SECONDS < config.LLM_MAX_TOTAL_SECONDS
+
+
+# --- PerThreadLastModel ----------------------------------------------------------------
+
+
+import threading  # noqa: E402
+
+
+def run_in_threads(*targets):
+    threads = [threading.Thread(target=t) for t in targets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert not any(t.is_alive() for t in threads)
+
+
+class ThreadRoutedModels:
+    """SDK stand-in: the thread named "fallback" gets a 404 on m1 (so its answer comes from m2)."""
+
+    def __init__(self, barrier):
+        self.barrier = barrier
+
+    def generate_content(self, *, model, contents, config):
+        if threading.current_thread().name == "fallback" and model == "m1":
+            raise api_error(404, status="NOT_FOUND")
+        return ok()
+
+
+def test_gemini_last_model_is_per_thread():
+    barrier = threading.Barrier(2, timeout=5)
+    client, _, _ = make_client([], sdk_client=SimpleNamespace(models=ThreadRoutedModels(barrier)))
+    seen = {}
+
+    def worker():
+        generate(client)
+        barrier.wait()  # both calls done before either reads last_model
+        seen[threading.current_thread().name] = client.last_model
+
+    threads = [threading.Thread(target=worker, name=name) for name in ("primary", "fallback")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+
+    assert seen == {"primary": "m1", "fallback": "m2"}
+    assert client.last_model is None  # the main thread made no call
+
+
+def test_fake_llm_last_model_is_per_thread():
+    fake = FakeLLM(lambda prompt, schema, system: {"value": 1}, model="fake-x")
+    barrier = threading.Barrier(2, timeout=5)
+    seen = {}
+
+    def caller():
+        fake.generate("p", Answer, system="s")
+        barrier.wait()
+        seen["caller"] = fake.last_model
+
+    def other():
+        barrier.wait()
+        seen["other"] = fake.last_model
+
+    run_in_threads(caller, other)
+
+    assert seen == {"caller": "fake-x", "other": None}
+    assert fake.last_model is None
+
+
+def test_last_model_setter_is_per_thread_on_the_mixin():
+    class Holder(llm_client.PerThreadLastModel):
+        pass
+
+    holder = Holder()
+    assert holder.last_model is None  # no storage yet
+    barrier = threading.Barrier(2, timeout=5)
+    seen = {}
+
+    def setter(name):
+        def target():
+            holder.last_model = name
+            barrier.wait()
+            seen[name] = holder.last_model
+        return target
+
+    run_in_threads(setter("a"), setter("b"))
+
+    assert seen == {"a": "a", "b": "b"}
+    holder.last_model = "main"
+    assert holder.last_model == "main"

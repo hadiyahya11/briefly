@@ -41,8 +41,17 @@ ARTICLE_RETENTION_DAYS = 10
 # gemini-2.5-flash was 404 for new keys. Fallbacks are tried in order once the
 # primary model is still overloaded/rate-limited after its retries.
 GEMINI_MODEL = "gemini-3.5-flash"
-GEMINI_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-flash-latest")
-LLM_MAX_RETRIES = 4  # retries per model on 429/5xx (so up to 5 attempts each)
+# Availability over quality: on 2026-12-14 both 3.5-flash and 3.8-flash
+# returned 503 for minutes while 3.5-flash-lite answered in about 1 s. The lite
+# model writes slightly plainer summaries and follows long instructions less
+# reliably, but a digest or an answer that arrives beats a better one that
+# doesn't; the outputs are schema-constrained and the cited ids are validated
+# either way. The model used is stored with each digest and logged per answer.
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-latest")
+# Retries per model on 429/5xx (so up to 3 attempts each, ~2 + 4 s of backoff
+# plus the requests: ~15 s on a busy model before moving on). Overload tends to
+# last minutes, so switching model early helps more than waiting longer.
+LLM_MAX_RETRIES = 2
 # None = don't send the parameter, keep the model's default (1.0). Google's
 # guidance for Gemini 3.x is to leave temperature at its default: lower values
 # can cause looping or degraded output with these reasoning models.
@@ -76,6 +85,37 @@ STORY_MAX_SUMMARY_CHARS = 1800
 STORY_MAX_BULLETS = 4  # per "Agree" / "Differ" list
 STORY_MAX_BULLET_CHARS = 250
 STORY_MAX_SOURCE_LINKS = 6  # one link per outlet, cited articles first
+
+# Reply-to-story chat (M4): one LLM call per question, grounded in the story's
+# cluster, a few archive articles found by hybrid search, and recent turns.
+CHAT_MAX_STORY_ARTICLES = 8  # cluster articles in the prompt (cited first, one per source first)
+CHAT_ARTICLE_CHARS = 4000  # text per story article (more than the digest: one story, detailed questions)
+CHAT_BACKGROUND_ARTICLES = 4  # archive articles (same topic, last ARTICLE_RETENTION_DAYS) for background
+CHAT_BACKGROUND_CHARS = 1500  # text per background article: context, not the main source
+CHAT_HISTORY_TURNS = 6  # previous messages (user + assistant) about this story sent back to the model
+CHAT_MAX_QUESTION_CHARS = 1000  # longer questions are refused (prompt size, abuse)
+CHAT_COOLDOWN_SECONDS = 10  # min. gap between two questions of one chat (free-tier Gemini quota)
+CHAT_MAX_ANSWER_CHARS = 2500  # the answer text is cut to this (plain text, before escaping)
+# Background floor: minimum dense cosine similarity between the query (headline
+# + question, bge query prefix) and an archive article. Without it RRF always
+# returns CHAT_BACKGROUND_ARTICLES hits, however unrelated. Calibrated on
+# 2026-12-14: on 5 real story questions, clearly related archive articles
+# (earlier coverage of the same telescope, the same model) scored 0.69-0.83
+# and off-topic ones 0.58-0.67; on the 120 M3 labelled pairs (title as query),
+# "far" pairs never passed 0.57, different-story pairs had p95 0.74 and
+# same-story pairs median 0.78. 0.70 drops the off-topic hits and keeps
+# same-topic background (background needn't be the same story).
+CHAT_BACKGROUND_MIN_SIMILARITY = 0.70
+# The chat has its own Gemini client: a user is waiting, so it gives up much
+# sooner than the digest (one retry per model, a short request timeout, and a
+# total budget; the deadline is only checked between requests, so the request
+# timeout bounds the overshoot).
+CHAT_LLM_MAX_RETRIES = 1
+CHAT_LLM_TIMEOUT_SECONDS = 20  # leaves room in the 60 s budget for a fallback if the primary hangs
+CHAT_LLM_MAX_TOTAL_SECONDS = 60
+# /digest: if a topic is still building after this long, the "Building…" note
+# is edited once to say Gemini is busy.
+DIGEST_PROGRESS_NOTE_SECONDS = 20
 
 # clustering evaluation (python -m briefly.eval): LLM-labelled article pairs
 EVAL_DIR = DATA_DIR / "eval"

@@ -881,3 +881,59 @@ def test_count_points_matches_indexed_articles(conn, client, fakes):
     run_index(conn, client, fakes)
 
     assert store.count_points(client) == 4
+
+
+# --- hybrid_search: dense_score_threshold ---------------------------------------
+
+
+@pytest.fixture
+def floor_index(client):
+    """Doc 1 is close in meaning (cosine 1.0) but shares no keyword; doc 2 shares the
+    keywords but is unrelated in meaning (cosine 0); doc 3 is in between (cosine ~0.71)."""
+    add_point(client, 1, "alpha", dense_vec(d0=1.0))
+    add_point(client, 2, "election vote", dense_vec(d1=1.0))
+    add_point(client, 3, "election", dense_vec(d0=1.0, d1=1.0))
+    return client
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_hybrid_search_threshold_none_keeps_plain_results(floor_index, mode):
+    assert ids_of(search(floor_index, mode=mode, dense_score_threshold=None)) == ids_of(search(floor_index, mode=mode))
+
+
+def test_hybrid_mode_without_threshold_brings_back_keyword_only_match(floor_index):
+    assert 2 in ids_of(search(floor_index, mode="hybrid"))
+
+
+def test_hybrid_mode_threshold_excludes_sparse_only_match_below_dense_floor(floor_index):
+    """The BM25 prefetch runs over the dense candidates above the floor, so doc 2 can't sneak in."""
+    hits = ids_of(search(floor_index, mode="hybrid", dense_score_threshold=0.5))
+
+    assert set(hits) == {1, 3}
+
+
+def test_hybrid_mode_threshold_keeps_only_points_above_floor(floor_index):
+    assert ids_of(search(floor_index, mode="hybrid", dense_score_threshold=0.9)) == [1]
+
+
+def test_hybrid_mode_threshold_above_every_point_returns_nothing(floor_index):
+    assert search(floor_index, mode="hybrid", dense_score_threshold=1.01) == []
+
+
+def test_hybrid_mode_threshold_still_applies_filters(floor_index):
+    add_point(floor_index, 4, "election", dense_vec(d0=1.0), topic="science")
+
+    hits = ids_of(search(floor_index, mode="hybrid", dense_score_threshold=0.5, topic="ai", exclude_ids=[3]))
+
+    assert hits == [1]
+
+
+def test_dense_mode_respects_threshold(floor_index):
+    hits = search(floor_index, mode="dense", dense_score_threshold=0.5)
+
+    assert ids_of(hits) == [1, 3]
+    assert all(hit.score >= 0.5 for hit in hits)
+
+
+def test_sparse_mode_ignores_threshold(floor_index):
+    assert set(ids_of(search(floor_index, mode="sparse", dense_score_threshold=0.99))) == {2, 3}

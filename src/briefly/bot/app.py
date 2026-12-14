@@ -10,7 +10,9 @@ for updates (no public URL needed) and its ``JobQueue`` runs
 
 A digest is sent as a header message and then **one message per story**,
 and each story message id is saved in ``story_messages``, so a reply to a
-story can later be answered from that story's articles.
+story is answered from that story's articles (``answer_reply``, RAG in
+``briefly.chat``). The bot's answers are saved in ``story_messages`` too, so
+replying to an answer continues the same conversation.
 
 Concurrency design
 ------------------
@@ -42,15 +44,21 @@ blocking would freeze the bot (no replies while an ingest runs), so:
   time by default (``concurrent_updates=1``), so a ``/digest`` building for
   minutes (or waiting on ``digest_lock``) would hold up every other update.
   Its handler is registered with ``block=False``, so it runs as a background
-  task and ``/help`` etc. still answer meanwhile (step 2's reply handler will
-  do the same). The access gate (group -1) stays blocking: it must finish
-  before any other handler sees the update.
+  task and ``/help`` etc. still answer meanwhile. The text handler (chat
+  answers, one Gemini call each) is non-blocking for the same reason. The
+  access gate (group -1) stays blocking: it must finish before any other
+  handler sees the update.
+* **Chat guards.** Per chat: a cooldown (``CHAT_COOLDOWN_SECONDS``, for the
+  free-tier Gemini quota) and an ``asyncio.Lock``, so a question sent while
+  the previous answer is being written waits for it (and then sees it in
+  the history) instead of running in parallel.
 * **Flood protection.** Messages of a burst (a digest is ~18) are spaced by
   ``TELEGRAM_SEND_INTERVAL_SECONDS``, and a ``RetryAfter`` is waited out once.
 """
 import asyncio
 import html
 import logging
+import math
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -59,8 +67,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from qdrant_client import QdrantClient
-from telegram import BotCommand, LinkPreviewOptions, Update
-from telegram.constants import ChatType, ParseMode
+from telegram import BotCommand, LinkPreviewOptions, ReplyParameters, Update
+from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application,
@@ -72,12 +80,12 @@ from telegram.ext import (
     filters,
 )
 
-from briefly import config
+from briefly import config, db
 from briefly.bot import pipeline
-from briefly.bot.format import split_message
+from briefly.bot.format import format_chat_answer, split_message
 from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
 from briefly.index.store import ensure_collection, get_client
-from briefly.llm.client import GeminiClient, LLMClient
+from briefly.llm.client import GeminiClient, LLMClient, LLMError
 from briefly.sources import Topic, load_sources
 
 logger = logging.getLogger(__name__)
@@ -85,15 +93,21 @@ logger = logging.getLogger(__name__)
 STATE_KEY = "state"
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 GENERIC_ERROR = "Something went wrong, try again later."
-STORY_CHAT_SOON = "Chat about stories is coming soon."
 TEXT_HINT = "Send /digest for today's news, or reply to a story message to ask about it. /help lists the commands."
+NOT_A_STORY = (
+    "I can only discuss stories from a digest: reply to a story message (or to one of my answers about it)."
+)
+EMPTY_QUESTION = "Reply to the story with a question about it."
+QUESTION_TOO_LONG = f"That's a long one: please keep questions under {config.CHAT_MAX_QUESTION_CHARS} characters."
+CHAT_UNAVAILABLE = "I couldn't answer right now, try again in a minute."
+TYPING_REFRESH_SECONDS = 4.5  # Telegram shows "typing…" for about 5 s per chat action
 
 
 @dataclass
 class BotState:
     """Everything the handlers and jobs share, stored in ``application.bot_data[STATE_KEY]``.
 
-    ``qdrant`` and ``llm`` are created in ``post_init`` (not at build time),
+    ``qdrant``, ``llm`` and ``chat_llm`` are created in ``post_init`` (not at build time),
     so building the application never opens the Qdrant folder or needs an API
     key; tests can build it and inspect the handlers offline.
     """
@@ -105,12 +119,19 @@ class BotState:
     qdrant_factory: Callable[[], QdrantClient]
     clock: Callable[[], datetime]
     tz: ZoneInfo
+    # None: the chat shares the digest client (tests, offline runs)
+    chat_llm_factory: Callable[[], LLMClient] | None = None
     qdrant_lock: threading.Lock = field(default_factory=threading.Lock)
     ingest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     digest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     qdrant_client: QdrantClient | None = None  # the real client, closed on shutdown
     qdrant: LockedQdrant | None = None  # what the pipeline uses
-    llm: LLMClient | None = None
+    llm: LLMClient | None = None  # digests: patient (retries, long budget)
+    chat_llm: LLMClient | None = None  # chat answers: a user is waiting, gives up fast
+    # chat guards, per chat id: when the last question was accepted, and a lock
+    # so one chat's questions are answered one at a time
+    last_question_at: dict[int, datetime] = field(default_factory=dict)
+    chat_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
     def topic(self, key: str) -> Topic | None:
         return next((t for t in self.topics if t.key == key.lower()), None)
@@ -133,28 +154,32 @@ def parse_send_time(value: str, tz: ZoneInfo) -> time:
 # --- sending ---------------------------------------------------------------
 
 
-async def send_html(bot, chat_id: int, text: str) -> list:
+async def send_html(
+    bot, chat_id: int, text: str, *, reply_to: int | None = None, sent: list | None = None
+) -> list:
     """Send ``text`` (split if over the limit) as HTML without link previews; return the messages.
 
-    On Telegram's flood limit (``RetryAfter``) it waits the time asked and
-    retries once; a second refusal propagates.
+    ``reply_to``: the first part is sent as a reply to that message (still
+    sent if it was deleted meanwhile). On Telegram's flood limit
+    (``RetryAfter``) it waits the time asked and retries once; a second
+    refusal propagates. Pass ``sent`` (a list) to collect the messages as
+    they go out: if a later part fails, the caller still knows which arrived.
     """
-    sent = []
+    sent = [] if sent is None else sent
     for i, part in enumerate(split_message(text, config.TELEGRAM_MAX_MESSAGE_CHARS)):
         if i:
             await asyncio.sleep(config.TELEGRAM_SEND_INTERVAL_SECONDS)
+        options = {"parse_mode": ParseMode.HTML, "link_preview_options": NO_PREVIEW}
+        if reply_to is not None and i == 0:
+            options["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
         try:
-            message = await bot.send_message(
-                chat_id, part, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
-            )
+            message = await bot.send_message(chat_id, part, **options)
         except RetryAfter as exc:
             wait = exc.retry_after
             seconds = wait.total_seconds() if isinstance(wait, timedelta) else float(wait)
             logger.warning("chat %s: flood limit, retrying in %.0f s", chat_id, seconds)
             await asyncio.sleep(seconds)
-            message = await bot.send_message(
-                chat_id, part, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
-            )
+            message = await bot.send_message(chat_id, part, **options)
         sent.append(message)
     return sent
 
@@ -183,13 +208,33 @@ async def send_digest_messages(
     return count
 
 
+async def progress_note(bot, note, build: asyncio.Future, label: str) -> None:
+    """Wait up to ``DIGEST_PROGRESS_NOTE_SECONDS`` for ``build``; if it's still running, edit ``note`` once.
+
+    The user otherwise stares at "Building…" for minutes when Gemini is
+    overloaded (retries, fallback models). Best effort: an edit failure is
+    logged and ignored, and ``asyncio.wait`` never cancels the build.
+    """
+    done, _ = await asyncio.wait({build}, timeout=config.DIGEST_PROGRESS_NOTE_SECONDS)
+    if done:
+        return
+    try:
+        await bot.edit_message_text(
+            f"Gemini is busy right now, still working on the {label} digest…",
+            chat_id=note.chat_id, message_id=note.message_id,
+        )
+    except Exception:
+        logger.warning("could not edit the progress note in chat %s", note.chat_id, exc_info=True)
+
+
 async def deliver_topic(
     bot, state: BotState, topic: Topic, chat_ids: Sequence[int], *, notify_chat: int | None = None
 ) -> bool:
     """Today's digest of ``topic`` (re-sent if built, else built now) to every chat in ``chat_ids``.
 
     ``notify_chat`` is the chat that asked (``/digest``): it gets a
-    "Building…" note before the LLM call and a short apology if it fails.
+    "Building…" note before the LLM call (edited once if the build is slow,
+    see ``progress_note``) and a short apology if it fails.
     The daily job passes None and only logs. Returns False if the digest
     couldn't be built. Callers hold ``state.digest_lock``.
     """
@@ -198,11 +243,17 @@ async def deliver_topic(
     try:
         digest = await asyncio.to_thread(pipeline.find_today_digest, state.db_path, topic.key, now, state.tz)
         if digest is None:
+            note = None
             if notify_chat is not None:
-                await bot.send_message(notify_chat, f"Building today's {topic.label} digest…")
-            digest = await asyncio.to_thread(
+                note = await bot.send_message(notify_chat, f"Building today's {topic.label} digest…")
+            build = asyncio.ensure_future(asyncio.to_thread(
                 pipeline.build_today_digest, state.db_path, state.qdrant, state.llm, topic, now, state.tz
-            )
+            ))
+            if note is not None:
+                await progress_note(bot, note, build, topic.label)
+            digest = await build
+            if digest is not None:
+                logger.info("%s: digest %s built by model %s", topic.key, digest.id, digest.model)
         messages = await asyncio.to_thread(pipeline.load_digest_messages, state.db_path, digest, topic.label, day)
     except Exception:
         logger.exception("%s: digest could not be built", topic.key)
@@ -347,17 +398,120 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Plain text: a reply to a story message gets a placeholder (step 2: RAG chat), anything else a hint."""
+    """Plain text: a reply to a story (or to an answer about one) is a question; anything else gets a hint."""
     message = update.effective_message
     replied = message.reply_to_message
-    if replied is not None:
-        state = _state(context)
-        sent = await asyncio.to_thread(pipeline.lookup_story, state.db_path, message.chat_id, replied.message_id)
-        if sent is not None:
-            logger.info("chat %s: reply to story %s", message.chat_id, sent.story.id)
-            await message.reply_text(STORY_CHAT_SOON)
+    if replied is None:
+        await message.reply_text(TEXT_HINT)
+        return
+    state = _state(context)
+    sent = await asyncio.to_thread(pipeline.lookup_story, state.db_path, message.chat_id, replied.message_id)
+    if sent is None:
+        await message.reply_text(NOT_A_STORY)
+        return
+    await answer_reply(update, context, sent)
+
+
+def cooldown_left(state: BotState, chat_id: int, now: datetime) -> float:
+    """Seconds this chat still has to wait before its next question (0 if it may ask now)."""
+    last = state.last_question_at.get(chat_id)
+    if last is None:
+        return 0.0
+    return max(0.0, config.CHAT_COOLDOWN_SECONDS - (now - last).total_seconds())
+
+
+async def keep_typing(bot, chat_id: int) -> None:
+    """Show "typing…" until cancelled (the action lasts ~5 s, so it's re-sent).
+
+    Purely cosmetic, so any failure just ends the loop: it must never break
+    or delay the answer.
+    """
+    try:
+        while True:
+            await bot.send_chat_action(chat_id, ChatAction.TYPING)
+            await asyncio.sleep(TYPING_REFRESH_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("chat %s: typing action failed", chat_id, exc_info=True)
+
+
+async def answer_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, sent: db.SentStory) -> None:
+    """Answer a question about the story ``sent`` and record the exchange.
+
+    Guards first (empty/too long, per-chat cooldown), then the per-chat lock,
+    so questions of one chat are answered in order and each sees the previous
+    answer in its history. The RAG work (SQLite, Qdrant, Gemini) runs in a
+    thread; the turns are saved only once the answer was sent.
+    """
+    state = _state(context)
+    message = update.effective_message
+    chat_id = message.chat_id
+    question = (message.text or "").strip()
+    if not question:
+        await message.reply_text(EMPTY_QUESTION)
+        return
+    if len(question) > config.CHAT_MAX_QUESTION_CHARS:
+        await message.reply_text(QUESTION_TOO_LONG)
+        return
+    asked_at = state.clock()
+    wait = cooldown_left(state, chat_id, asked_at)
+    if wait > 0:
+        await message.reply_text(
+            f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in {math.ceil(wait)} s."
+        )
+        return
+    state.last_question_at[chat_id] = asked_at
+
+    lock = state.chat_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        logger.info("chat %s: question about story %s (%d chars)", chat_id, sent.story.id, len(question))
+        typing = asyncio.create_task(keep_typing(context.bot, chat_id))
+        try:
+            reply = await asyncio.to_thread(
+                pipeline.answer_story_question,
+                state.db_path, state.qdrant, state.chat_llm or state.llm, sent, question, asked_at,
+            )
+        except LLMError as exc:
+            logger.error("chat %s: story %s: answer failed: %s", chat_id, sent.story.id, exc)
+            await message.reply_text(CHAT_UNAVAILABLE)
             return
-    await message.reply_text(TEXT_HINT)
+        finally:
+            typing.cancel()
+
+        text = format_chat_answer(reply.answer, reply.cited_articles)
+        delivered: list = []  # filled part by part, so a failure after part 1 still records part 1
+        try:
+            await send_html(context.bot, chat_id, text, reply_to=message.message_id, sent=delivered)
+        finally:
+            if delivered:
+                await record_exchange(state, sent, question, message.message_id, reply.answer, delivered, asked_at)
+
+
+async def record_exchange(
+    state: BotState, sent: db.SentStory, question: str, question_message_id: int,
+    answer: str, delivered: Sequence, asked_at: datetime,
+) -> None:
+    """Save a delivered exchange; a failure is only logged (the user already has the answer).
+
+    Losing it costs the history for the next follow-up and the reply mapping
+    of this answer, which is better than an error message after a good answer.
+    """
+    try:
+        await asyncio.to_thread(
+            pipeline.record_chat_exchange,
+            state.db_path,
+            chat_id=sent.chat_id,
+            story_id=sent.story.id,
+            question=question,
+            question_message_id=question_message_id,
+            answer=answer,
+            answer_message_ids=[m.message_id for m in delivered],
+            asked_at=asked_at,
+            answered_at=state.clock(),
+        )
+    except Exception:
+        logger.exception("chat %s: story %s: could not record the exchange", sent.chat_id, sent.story.id)
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -439,6 +593,7 @@ async def post_init(application: Application) -> None:
     # create the collection now, once, so two jobs can't race to create it
     await asyncio.to_thread(ensure_collection, state.qdrant)
     state.llm = state.llm_factory()
+    state.chat_llm = state.chat_llm_factory() if state.chat_llm_factory is not None else state.llm
     try:  # the "/" menu in Telegram clients; cosmetic, so a failure is only logged
         await application.bot.set_my_commands(
             [
@@ -474,6 +629,20 @@ def schedule_jobs(application: Application, state: BotState) -> None:
     application.job_queue.run_daily(digest_job, time=send_at, name="daily-digest")
 
 
+def chat_gemini_client() -> GeminiClient:
+    """The chat's Gemini client: one retry per model, short timeouts (``CHAT_LLM_*``).
+
+    Separate from the digest client because the trade-off differs: a digest
+    can take minutes, a user waiting for an answer can't, so the chat moves
+    to the next model sooner and gives up within about a minute.
+    """
+    return GeminiClient(
+        max_retries=config.CHAT_LLM_MAX_RETRIES,
+        timeout_seconds=config.CHAT_LLM_TIMEOUT_SECONDS,
+        max_total_seconds=config.CHAT_LLM_MAX_TOTAL_SECONDS,
+    )
+
+
 def build_application(
     token: str,
     *,
@@ -481,6 +650,7 @@ def build_application(
     db_path: Path = config.DB_PATH,
     topics: list[Topic] | None = None,
     llm_factory: Callable[[], LLMClient] = GeminiClient,
+    chat_llm_factory: Callable[[], LLMClient] | None = None,
     qdrant_factory: Callable[[], QdrantClient] = lambda: get_client(any_thread=True),
     clock: Callable[[], datetime] = _utc_now,
     with_jobs: bool = True,
@@ -490,7 +660,9 @@ def build_application(
     Building makes no network call and opens nothing: the token is only used
     once polling starts, and Qdrant/the LLM are created in ``post_init``.
     The factories, ``db_path``, ``topics`` and ``clock`` are injectable so
-    tests can run handlers with fakes.
+    tests can run handlers with fakes. ``chat_llm_factory`` defaults to
+    ``chat_gemini_client``, or to ``llm_factory`` when only that one is given
+    (so a test passing a fake LLM never builds a real client).
     """
     allowed = frozenset(allowed_chat_ids)
     state = BotState(
@@ -498,6 +670,7 @@ def build_application(
         topics=topics if topics is not None else load_sources(),
         allowed_chat_ids=allowed,
         llm_factory=llm_factory,
+        chat_llm_factory=chat_llm_factory or (chat_gemini_client if llm_factory is GeminiClient else llm_factory),
         qdrant_factory=qdrant_factory,
         clock=clock,
         tz=ZoneInfo(config.DIGEST_TIMEZONE),
@@ -514,7 +687,11 @@ def build_application(
     application.add_handler(CommandHandler("sources", sources_command))
     # block=False: a build can take minutes; other updates keep being handled meanwhile
     application.add_handler(CommandHandler("digest", digest_command, block=False))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message))
+    # block=False: an answer is a Gemini call (seconds to a minute). New
+    # messages only: an edited question must not trigger a second answer.
+    application.add_handler(
+        MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, text_message, block=False)
+    )
     application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     application.add_error_handler(on_error)
 

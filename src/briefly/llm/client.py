@@ -28,6 +28,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -56,7 +57,10 @@ class LLMClient(Protocol):
     """Anything that turns a prompt into a validated instance of ``schema``.
 
     ``last_model`` names the model that produced the latest answer (it can be
-    a fallback), so callers can record it next to what they store.
+    a fallback), so callers can record it next to what they store. Read it
+    right after ``generate`` in the same thread: the implementations below
+    keep it per thread, so a call running in another worker thread on the
+    same client can't overwrite it in between.
     """
 
     last_model: str | None
@@ -131,7 +135,32 @@ def _usage(response: Any) -> str:
     return " tokens " + " ".join(parts) if parts else ""
 
 
-class GeminiClient:
+class PerThreadLastModel:
+    """Mixin: ``last_model`` stored per thread (``threading.local``).
+
+    The bot calls one client from several worker threads (``asyncio.to_thread``):
+    with a plain attribute, a digest build reading ``last_model`` after its
+    ``generate`` could see the model of another thread's call that finished
+    in between. Per-thread storage fixes that without changing the
+    ``generate`` signature, so every caller and fake keeps working; a caller
+    reads it in the thread that made the call, which is always the case here.
+    """
+
+    _local: threading.local
+
+    @property
+    def last_model(self) -> str | None:
+        local = self.__dict__.get("_local")
+        return getattr(local, "model", None) if local is not None else None
+
+    @last_model.setter
+    def last_model(self, value: str | None) -> None:
+        if "_local" not in self.__dict__:
+            self._local = threading.local()
+        self._local.model = value
+
+
+class GeminiClient(PerThreadLastModel):
     """``LLMClient`` backed by the Gemini API (``google-genai``) with structured output.
 
     Nothing touches the network until ``generate`` is called; creating the
@@ -321,7 +350,7 @@ class FakeCall:
 Responder = Callable[[str, type[BaseModel], str], Any]
 
 
-class FakeLLM:
+class FakeLLM(PerThreadLastModel):
     """Offline ``LLMClient`` for tests and demos: canned answers, every call recorded.
 
     ``responses`` is either

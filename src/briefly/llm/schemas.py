@@ -71,3 +71,21 @@ class PairLabels(BaseModel):
     """One labelling batch: one judgement per <pair> block."""
 
     labels: list[PairJudgement] = Field(description="One entry per <pair> block, in the same order.")
+
+
+class ChatAnswer(BaseModel):
+    """The answer to a user's question about one story (reply-to-story chat)."""
+
+    answer: str = Field(
+        description=(
+            "The answer in plain text (no Markdown, no HTML), a few short paragraphs separated by "
+            "blank lines, saying which source reports what. If the articles don't contain the "
+            "answer, say so plainly."
+        )
+    )
+    cited_ids: list[int] = Field(
+        description="Ids of the provided articles (story or background) the answer relies on; empty if none."
+    )
+    used_background: bool = Field(
+        description="True if the answer uses any <background> article, false if only the story's articles."
+    )
