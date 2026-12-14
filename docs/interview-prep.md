@@ -6,7 +6,7 @@ Study sheet for talking about Briefly in interviews. Each milestone has its own 
 - [M1: Ingestion](milestones/M1-ingestion.md)
 - [M2: Index and clustering](milestones/M2-index-and-clustering.md)
 - [M3: Digest, LLM layer and clustering eval](milestones/M3-digest-and-llm.md)
-- M4: Telegram bot and RAG chat (coming)
+- [M4: Telegram bot and RAG chat](milestones/M4-bot-and-rag.md)
 - M5: Deploy (coming)
 
 **How to use it:** read the talking points, then answer each question out loud *without looking*, in about 1 minute. A good answer covers **what** you did, **why** (the trade-off you made) and **what you'd improve**.

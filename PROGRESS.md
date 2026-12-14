@@ -10,7 +10,7 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | 1 | Ingestion: sources, SQLite, fetch, full text, dedupe | Done (2026-12-01) |
 | 2 | Index and clustering | Done 2026-12-08 |
 | 3 | Digest (Gemini) | Done 2026-12-09 |
-| 4 | Telegram bot | Not started |
+| 4 | Telegram bot | Done 2026-12-14 |
 | 5 | Polish and deploy | Not started |
 
 ## Done so far
@@ -117,8 +117,25 @@ Target: demo-ready around 2026-12-15.
 - 916 tests passing.
 - Study doc: `docs/milestones/M3-digest-and-llm.md`.
 
+### M4: Telegram bot and RAG chat (2026-12-14, agent-implemented, live as @Briefly_yh11_bot)
+- **`bot/`:**
+  - one long-polling process;
+  - an access gate (TypeHandler in group -1);
+  - /start /help /topics /sources /digest (non-blocking, reuses today's digest);
+  - one HTML message per story, recorded in story_messages;
+  - JobQueue: ingest + index every 4 h, digest at 08:00 Europe/Paris;
+  - blocking work in to_thread, a SQLite connection per thread, one Qdrant client behind a per-call lock (`LockedQdrant`; local Qdrant isn't thread-safe);
+  - the token redacted from logs.
+- **`chat/`:**
+  - reply to a story (or to the bot's answer), or type a plain follow-up within 30 min;
+  - context: the cluster articles + hybrid-search background (similarity floor 0.70) + the last 6 turns;
+  - cited ids validated; turns recorded after the send.
+- **Reliability (from the live run: 429 quota, 503/504 overload):** flash-lite as the first fallback, 2 retries per model, a separate chat client (60 s budget), a "Gemini is busy" note.
+- 1316 tests passing.
+- Study doc: `docs/milestones/M4-bot-and-rag.md`.
+
 ## Next steps
-**M4: Telegram bot and RAG chat** (not started; waiting for the user's go). Needs a BotFather token and the user's chat ID in `.env`.
+**M5: deploy and polish** (Docker, VPS, prune, README, demo GIF, final mock interview). Wait for the user's go.
 
 ## Design decisions
 - **SQLite and Qdrant together:** SQLite is the source of truth (articles, clusters, digests, message map, chat history). Qdrant is a search index that can be rebuilt from it, linked by the article `id`.
