@@ -32,15 +32,23 @@ SPARSE_VECTOR = "text"
 PREFETCH_LIMIT = 50  # candidates per vector before fusion; must be well above the final limit
 
 
-def get_client(path: Path | str = config.QDRANT_PATH) -> QdrantClient:
+def get_client(path: Path | str = config.QDRANT_PATH, *, any_thread: bool = False) -> QdrantClient:
     """Open the local, embedded Qdrant store at ``path`` (tests use ``":memory:"``).
 
     In local mode only one client can open a folder at a time (it's locked),
     so a process should create one client and reuse it.
+
+    ``any_thread=True`` lets threads other than the creating one use the
+    client. Local mode persists each collection through a sqlite3 connection
+    whose ``check_same_thread`` depends on how SQLite was compiled
+    (``THREADSAFE=1`` on conda and Debian, ``2`` on the macOS system build,
+    which would make a worker thread fail). The bot needs it (it creates the
+    client on the event loop and uses it from ``asyncio.to_thread`` workers);
+    it's only safe because the bot serializes every call with a lock.
     """
     if str(path) == ":memory:":
-        return QdrantClient(location=":memory:")
-    return QdrantClient(path=str(path))
+        return QdrantClient(location=":memory:", force_disable_check_same_thread=any_thread)
+    return QdrantClient(path=str(path), force_disable_check_same_thread=any_thread)
 
 
 def ensure_collection(client: QdrantClient) -> None:

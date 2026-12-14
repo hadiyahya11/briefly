@@ -61,7 +61,21 @@ DIGEST_ARTICLE_CHARS = 3000  # per-article text budget in the digest prompt
 # Articles of one story sent to the LLM (one per source first, then the most
 # recent): bounds the prompt when a big story has many near-identical pieces.
 DIGEST_MAX_ARTICLES_PER_STORY = 6
-DIGEST_TIMEZONE = "Europe/Paris"  # when the daily digest is sent (used by the bot, M4)
+DIGEST_TIMEZONE = "Europe/Paris"  # when the daily digest is sent, and what "today" means for /digest
+
+# Telegram bot (M4)
+DIGEST_SEND_TIME = "08:00"  # HH:MM, local time in DIGEST_TIMEZONE
+RUN_INGEST_ON_START = True  # run the first ingest job shortly after start, not INGEST_EVERY_HOURS later
+INGEST_FIRST_DELAY_SECONDS = 10  # delay before that first run (lets the bot finish starting up)
+TELEGRAM_MAX_MESSAGE_CHARS = 4096  # Telegram's limit per text message (after entity parsing)
+TELEGRAM_SEND_INTERVAL_SECONDS = 0.3  # pause between the messages of a burst (simple flood protection)
+# A story message is kept well under the limit, so it's never split in practice:
+# these caps apply to the plain text (before HTML escaping), with "…" when cut.
+STORY_MAX_HEADLINE_CHARS = 200
+STORY_MAX_SUMMARY_CHARS = 1800
+STORY_MAX_BULLETS = 4  # per "Agree" / "Differ" list
+STORY_MAX_BULLET_CHARS = 250
+STORY_MAX_SOURCE_LINKS = 6  # one link per outlet, cited articles first
 
 # clustering evaluation (python -m briefly.eval): LLM-labelled article pairs
 EVAL_DIR = DATA_DIR / "eval"

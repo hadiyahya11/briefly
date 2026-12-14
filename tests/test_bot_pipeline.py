@@ -1,0 +1,354 @@
+"""Tests for briefly.bot.pipeline: temp SQLite, FakeLLM, patched clustering, fake ingest/index."""
+import sqlite3
+import threading
+from collections import Counter
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from briefly import db
+from briefly.bot import pipeline
+from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
+from briefly.digest.digest import fake_digest_llm
+from briefly.llm.client import FakeLLM, LLMError
+from bot_helpers import AI, NOW, SCIENCE, add_article, patch_clusters, seed_clusters, seed_digest
+
+PARIS = ZoneInfo("Europe/Paris")
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "bot.sqlite"
+    pipeline.init_database(path)
+    return path
+
+
+@pytest.fixture
+def setup_conn(db_path):
+    """A connection for seeding the database (the pipeline opens its own)."""
+    conn = db.connect(db_path)
+    yield conn
+    conn.close()
+
+
+# --- LockedQdrant ------------------------------------------------------------------
+
+
+class SpyClient:
+    def __init__(self, lock=None):
+        self.lock = lock
+        self.name = "spy"
+        self.seen_locked = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def search(self, x, *, k=1):
+        self.seen_locked.append(self.lock.locked())
+        return ("result", x, k)
+
+    def fail(self):
+        raise ValueError("boom")
+
+
+def test_locked_qdrant_holds_lock_during_call():
+    lock = threading.Lock()
+    client = SpyClient(lock)
+
+    result = LockedQdrant(client, lock).search(5, k=2)
+
+    assert result == ("result", 5, 2)
+    assert client.seen_locked == [True]
+    assert not lock.locked()
+
+
+def test_locked_qdrant_call_from_another_thread_waits_for_lock():
+    lock = threading.Lock()
+    proxy = LockedQdrant(SpyClient(lock), lock)
+    done = threading.Event()
+
+    def worker():
+        proxy.search(1)
+        done.set()
+
+    with lock:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert not done.wait(timeout=0.2)  # blocked while the lock is held
+    assert done.wait(timeout=5)
+    thread.join(timeout=5)
+
+
+def test_locked_qdrant_releases_lock_when_call_raises():
+    lock = threading.Lock()
+
+    with pytest.raises(ValueError, match="boom"):
+        LockedQdrant(SpyClient(lock), lock).fail()
+    assert not lock.locked()
+
+
+def test_locked_qdrant_passes_non_callable_attributes_through():
+    lock = threading.Lock()
+    client = SpyClient(lock)
+
+    assert LockedQdrant(client, lock).name == "spy"
+
+
+def test_locked_qdrant_missing_attribute_raises_attribute_error():
+    lock = threading.Lock()
+
+    with pytest.raises(AttributeError):
+        LockedQdrant(SpyClient(lock), lock).no_such_method
+
+
+def test_locked_qdrant_works_with_real_in_memory_client(qdrant):
+    from briefly import config
+    from briefly.index import store
+
+    proxy = LockedQdrant(qdrant, threading.Lock())
+    store.ensure_collection(proxy)
+
+    assert proxy.collection_exists(config.COLLECTION)
+
+
+# --- ingest_and_index ------------------------------------------------------------------
+
+
+def test_ingest_and_index_sums_stats_and_reports_indexed(db_path):
+    seen = {}
+
+    def fake_ingest(conn, topics):
+        seen["ingest"] = (conn, topics)
+        return {
+            ("ai", "BBC"): Counter(new=2, duplicate=1, no_text=1),
+            ("science", "Nature"): Counter(new=3, duplicate=4),
+        }
+
+    def fake_index(conn, qdrant):
+        seen["index"] = (conn, qdrant)
+        return 5
+
+    report = pipeline.ingest_and_index(db_path, "QDRANT", [AI, SCIENCE], ingest=fake_ingest, index=fake_index)
+
+    assert report == pipeline.IngestReport(new=5, duplicate=5, no_text=1, indexed=5)
+    assert seen["ingest"][1] == [AI, SCIENCE]
+    assert seen["index"] == (seen["ingest"][0], "QDRANT")  # same connection, the given Qdrant
+
+
+def test_ingest_and_index_passes_none_for_all_topics(db_path):
+    topics_seen = []
+
+    pipeline.ingest_and_index(
+        db_path, None, None, ingest=lambda conn, topics: topics_seen.append(topics) or {}, index=lambda c, q: 0
+    )
+
+    assert topics_seen == [None]
+
+
+def test_ingest_and_index_empty_stats_are_zero(db_path):
+    report = pipeline.ingest_and_index(db_path, None, ingest=lambda c, t: {}, index=lambda c, q: 0)
+
+    assert report == pipeline.IngestReport(new=0, duplicate=0, no_text=0, indexed=0)
+
+
+def test_ingest_and_index_closes_connection_and_propagates_errors(db_path):
+    conns = []
+
+    def failing_index(conn, qdrant):
+        conns.append(conn)
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        pipeline.ingest_and_index(db_path, None, ingest=lambda c, t: {}, index=failing_index)
+    with pytest.raises(sqlite3.ProgrammingError):
+        conns[0].execute("SELECT 1")
+
+
+# --- find_today_digest / build_today_digest -------------------------------------------
+
+
+def test_find_today_digest_none_before_any_build(db_path):
+    assert pipeline.find_today_digest(db_path, "ai", NOW, PARIS) is None
+
+
+def test_find_today_digest_finds_digest_of_the_local_day(db_path, setup_conn):
+    digest_id = seed_digest(setup_conn, created_at=NOW.replace(hour=0, minute=30) - timedelta(hours=1))  # 00:30 Paris
+
+    assert pipeline.find_today_digest(db_path, "ai", NOW, PARIS).id == digest_id
+
+
+def test_find_today_digest_ignores_yesterdays(db_path, setup_conn):
+    seed_digest(setup_conn, created_at=NOW - timedelta(days=1))
+
+    assert pipeline.find_today_digest(db_path, "ai", NOW, PARIS) is None
+
+
+def test_build_today_digest_builds_saves_and_returns(db_path, setup_conn, monkeypatch):
+    seed_clusters(setup_conn, monkeypatch, n_stories=2)
+    llm = fake_digest_llm()
+
+    digest = pipeline.build_today_digest(db_path, None, llm, AI, NOW, PARIS)
+
+    assert llm.call_count == 1
+    assert isinstance(digest, db.StoredDigest)
+    assert len(digest.stories) == 2
+    assert pipeline.find_today_digest(db_path, "ai", NOW, PARIS).id == digest.id
+
+
+def test_build_today_digest_reuses_saved_digest_without_llm_call(db_path, setup_conn, monkeypatch):
+    seed_clusters(setup_conn, monkeypatch)
+    llm = fake_digest_llm()
+
+    first = pipeline.build_today_digest(db_path, None, llm, AI, NOW, PARIS)
+    second = pipeline.build_today_digest(db_path, None, llm, AI, NOW + timedelta(hours=3), PARIS)
+
+    assert llm.call_count == 1
+    assert second.id == first.id
+
+
+def test_build_today_digest_new_day_builds_again(db_path, setup_conn, monkeypatch):
+    seed_clusters(setup_conn, monkeypatch)
+    llm = fake_digest_llm()
+
+    first = pipeline.build_today_digest(db_path, None, llm, AI, NOW, PARIS)
+    second = pipeline.build_today_digest(db_path, None, llm, AI, NOW + timedelta(days=1), PARIS)
+
+    assert llm.call_count == 2
+    assert second.id != first.id
+
+
+def test_build_today_digest_empty_topic_returns_none_without_llm_call(db_path, monkeypatch):
+    cluster_calls = patch_clusters(monkeypatch, {})
+    llm = FakeLLM()
+
+    assert pipeline.build_today_digest(db_path, None, llm, AI, NOW, PARIS) is None
+    assert llm.call_count == 0
+    assert cluster_calls == ["ai"]
+    assert pipeline.find_today_digest(db_path, "ai", NOW, PARIS) is None
+
+
+def test_build_today_digest_llm_error_propagates_and_saves_nothing(db_path, setup_conn, monkeypatch):
+    seed_clusters(setup_conn, monkeypatch)
+
+    with pytest.raises(LLMError):
+        pipeline.build_today_digest(db_path, None, FakeLLM([LLMError("quota")]), AI, NOW, PARIS)
+    assert pipeline.find_today_digest(db_path, "ai", NOW, PARIS) is None
+
+
+# --- digest_messages / load_digest_messages ---------------------------------------------
+
+
+def test_digest_messages_none_is_a_single_empty_header():
+    messages = pipeline.digest_messages(None, [], "Science", date(2026, 12, 14))
+
+    assert len(messages) == 1
+    assert messages[0].story_id is None
+    assert "No stories" in messages[0].text
+
+
+def test_digest_messages_header_then_one_message_per_story(db_path, setup_conn):
+    seed_digest(setup_conn, stories=((("BBC", True),), (("Verge", True),)))
+    digest = pipeline.find_today_digest(db_path, "ai", NOW, PARIS)
+    articles = db.get_articles(setup_conn, [i for s in digest.stories for i in s.article_ids])
+
+    messages = pipeline.digest_messages(digest, articles, "AI & Tech", date(2026, 12, 14))
+
+    assert [m.story_id for m in messages] == [None] + [s.id for s in digest.stories]
+    assert "Top 2 stories" in messages[0].text
+    assert messages[1].text.startswith("<b>1. Headline 1</b>")
+    assert messages[2].text.startswith("<b>2. Headline 2</b>")
+    assert all(isinstance(m, OutgoingMessage) for m in messages)
+
+
+def test_load_digest_messages_reads_article_rows_for_links(db_path, setup_conn):
+    seed_digest(setup_conn, stories=((("BBC", True), ("Verge", False)),))
+    digest = pipeline.find_today_digest(db_path, "ai", NOW, PARIS)
+
+    messages = pipeline.load_digest_messages(db_path, digest, "AI", date(2026, 12, 14))
+
+    assert ">BBC</a>" in messages[1].text
+    assert ">Verge</a>" in messages[1].text
+    assert messages[1].text.index(">BBC</a>") < messages[1].text.index(">Verge</a>")  # cited first
+
+
+def test_load_digest_messages_none_does_not_need_the_database(tmp_path):
+    missing = tmp_path / "nowhere" / "x.sqlite"
+
+    messages = pipeline.load_digest_messages(missing, None, "AI", date(2026, 12, 14))
+
+    assert len(messages) == 1
+    assert not missing.exists()
+
+
+# --- record_story_messages / lookup_story ---------------------------------------------
+
+
+def test_record_then_lookup_story(db_path, setup_conn):
+    seed_digest(setup_conn, stories=((("BBC", True),), (("Verge", True), ("Wired", False))))
+    digest = pipeline.find_today_digest(db_path, "ai", NOW, PARIS)
+    s1, s2 = digest.stories
+
+    pipeline.record_story_messages(db_path, [(42, 100, s1.id), (42, 101, s2.id), (7, 100, s2.id)], NOW)
+
+    assert pipeline.lookup_story(db_path, 42, 100).story.id == s1.id
+    found = pipeline.lookup_story(db_path, 42, 101)
+    assert found.story.article_ids == s2.article_ids
+    assert found.story.cited_ids == s2.cited_ids
+    assert found.topic == "ai"
+    assert pipeline.lookup_story(db_path, 7, 100).story.id == s2.id
+
+
+def test_record_story_messages_is_committed_for_other_connections(db_path, setup_conn):
+    seed_digest(setup_conn)
+    story_id = pipeline.find_today_digest(db_path, "ai", NOW, PARIS).stories[0].id
+
+    pipeline.record_story_messages(db_path, [(1, 2, story_id)], NOW)
+
+    assert setup_conn.execute("SELECT COUNT(*) FROM story_messages").fetchone()[0] == 1
+
+
+def test_record_story_messages_is_all_or_nothing(db_path, setup_conn):
+    seed_digest(setup_conn)
+    story_id = pipeline.find_today_digest(db_path, "ai", NOW, PARIS).stories[0].id
+
+    with pytest.raises(sqlite3.IntegrityError):
+        pipeline.record_story_messages(db_path, [(1, 2, story_id), (1, 3, 99999)], NOW)
+    assert pipeline.lookup_story(db_path, 1, 2) is None
+
+
+def test_record_story_messages_empty_opens_nothing(tmp_path):
+    missing = tmp_path / "nowhere" / "x.sqlite"
+
+    pipeline.record_story_messages(missing, [], NOW)
+
+    assert not missing.exists()
+
+
+def test_lookup_story_unknown_message_is_none(db_path):
+    assert pipeline.lookup_story(db_path, 42, 1) is None
+
+
+# --- init_database / open_db --------------------------------------------------------
+
+
+def test_init_database_adds_story_messages_to_pre_m4_database(tmp_path):
+    path = tmp_path / "old.sqlite"
+    conn = db.connect(path)
+    conn.executescript(db.SCHEMA.split("-- Milestone 4")[0])  # the M3 schema
+    conn.commit()
+    assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'story_messages'").fetchone() is None
+    conn.close()
+
+    pipeline.init_database(path)
+
+    with pipeline.open_db(path) as conn:
+        names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "story_messages" in names
+
+
+def test_open_db_closes_connection_on_exit(db_path):
+    with pipeline.open_db(db_path) as conn:
+        add_article(conn, 1)
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")

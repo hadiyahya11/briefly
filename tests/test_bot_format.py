@@ -1,0 +1,446 @@
+"""Tests for briefly.bot.format: pure functions, no I/O."""
+import re
+from datetime import date
+
+import pytest
+
+from briefly import config
+from briefly.bot.format import (
+    ELLIPSIS,
+    REPLY_HINT,
+    format_digest_header,
+    format_story,
+    source_links,
+    split_message,
+    truncate,
+)
+from briefly.db import StoredStory
+
+
+def story(**overrides):
+    fields = dict(
+        id=1, rank=1, headline="Headline", summary="Summary.", agreements=(), differences=(),
+        article_ids=(1, 2), cited_ids=(1,),
+    )
+    fields.update(overrides)
+    return StoredStory(**fields)
+
+
+def article(id, source, url=None):
+    """A dict standing in for an sqlite3.Row."""
+    return {"id": id, "source": source, "url": url or f"https://{source.lower()}.example/{id}"}
+
+
+def hrefs(html_text):
+    return re.findall(r'<a href="([^"]*)">', html_text)
+
+
+def outlets(links):
+    return [re.search(r">(.*)</a>", link).group(1) for link in links]
+
+
+# --- truncate ---------------------------------------------------------------
+
+
+def test_truncate_keeps_short_text_stripped():
+    assert truncate("  short text  ", 50) == "short text"
+
+
+def test_truncate_cuts_at_word_boundary_with_ellipsis():
+    out = truncate("alpha beta gamma delta epsilon", 15)
+
+    assert len(out) <= 15
+    assert out.endswith(ELLIPSIS)
+    assert out[:-1] in {"alpha beta", "alpha"}  # whole words only
+
+
+def test_truncate_single_long_word_is_cut_hard():
+    out = truncate("x" * 50, 10)
+
+    assert out == "x" * 9 + ELLIPSIS
+
+
+def test_truncate_drops_trailing_punctuation_before_ellipsis():
+    out = truncate("one two, three four five six", 10)
+
+    assert not out[:-1].endswith((",", " "))
+
+
+# --- format_story: escaping ---------------------------------------------------
+
+
+def test_format_story_escapes_html_in_headline_summary_and_bullets():
+    s = story(
+        headline="<script>alert(1)</script> & co",
+        summary="A <b>bold</b> claim & more",
+        agreements=("x < y",),
+        differences=("a & b",),
+    )
+
+    text = format_story(s, [], rank=1, topic_label="AI & Tech")
+
+    assert "<script>" not in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; co" in text
+    assert "A &lt;b&gt;bold&lt;/b&gt; claim &amp; more" in text
+    assert "x &lt; y" in text
+    assert "a &amp; b" in text
+    assert "AI &amp; Tech" in text
+
+
+def test_format_story_escapes_quotes_and_ampersands_in_url():
+    url = 'https://e.com/a?q="x"&b=1'
+    s = story(article_ids=(1,), cited_ids=(1,))
+
+    text = format_story(s, [article(1, "BBC", url)], rank=1, topic_label="AI")
+
+    assert hrefs(text) == ["https://e.com/a?q=&quot;x&quot;&amp;b=1"]
+
+
+def test_format_story_escapes_source_name():
+    s = story(article_ids=(1,), cited_ids=(1,))
+
+    text = format_story(s, [article(1, "A&B <News>", "https://ab.example/1")], rank=1, topic_label="AI")
+
+    assert ">A&amp;B &lt;News&gt;</a>" in text
+
+
+def test_format_story_layout_rank_headline_and_footer():
+    text = format_story(story(headline="Big news"), [], rank=3, topic_label="Science")
+
+    assert text.startswith("<b>3. Big news</b>")
+    assert text.endswith(f"<i>Science · {REPLY_HINT}</i>")
+
+
+# --- source links -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "ftp://e.com/a", "/relative/path", "data:text/html,x"])
+def test_source_links_skip_non_http_urls(url):
+    s = story(article_ids=(1,), cited_ids=(1,))
+
+    assert source_links(s, [article(1, "BBC", url)]) == []
+
+
+def test_source_links_accept_uppercase_https_scheme():
+    s = story(article_ids=(1,), cited_ids=(1,))
+
+    assert len(source_links(s, [article(1, "BBC", "HTTPS://bbc.example/x")])) == 1
+
+
+def test_source_links_skipped_bad_url_lets_same_outlet_link_later():
+    s = story(article_ids=(1, 2), cited_ids=(1, 2))
+    rows = [article(1, "BBC", "javascript:x"), article(2, "BBC", "https://bbc.example/2")]
+
+    assert hrefs(" ".join(source_links(s, rows))) == ["https://bbc.example/2"]
+
+
+def test_source_links_one_per_outlet():
+    s = story(article_ids=(1, 2, 3), cited_ids=(1, 2, 3))
+    rows = [article(1, "BBC"), article(2, "BBC"), article(3, "Verge")]
+
+    assert outlets(source_links(s, rows)) == ["BBC", "Verge"]
+
+
+def test_source_links_cited_first_then_cluster_order():
+    s = story(article_ids=(1, 2, 3, 4), cited_ids=(3, 1))
+    rows = [article(i, name) for i, name in [(1, "A"), (2, "B"), (3, "C"), (4, "D")]]
+
+    assert outlets(source_links(s, rows)) == ["A", "C", "B", "D"]
+
+
+def test_source_links_cited_article_of_outlet_wins_over_uncited():
+    s = story(article_ids=(1, 2), cited_ids=(2,))
+    rows = [article(1, "BBC", "https://bbc.example/uncited"), article(2, "BBC", "https://bbc.example/cited")]
+
+    assert hrefs(" ".join(source_links(s, rows))) == ["https://bbc.example/cited"]
+
+
+def test_source_links_cited_id_missing_from_article_ids_still_linked():
+    s = story(article_ids=(1,), cited_ids=(1, 9))
+
+    assert outlets(source_links(s, [article(1, "A"), article(9, "Z")])) == ["A", "Z"]
+
+
+def test_source_links_ignores_missing_and_extra_rows():
+    s = story(article_ids=(1, 2), cited_ids=(1,))
+
+    assert outlets(source_links(s, [article(2, "B"), article(77, "Extra")])) == ["B"]
+
+
+def test_source_links_respect_limit():
+    s = story(article_ids=tuple(range(1, 11)), cited_ids=())
+    rows = [article(i, f"Outlet{i}") for i in range(1, 11)]
+
+    assert len(source_links(s, rows, limit=3)) == 3
+    assert len(source_links(s, rows)) == config.STORY_MAX_SOURCE_LINKS
+
+
+def test_format_story_without_links_has_no_sources_line():
+    text = format_story(story(), [], rank=1, topic_label="AI")
+
+    assert "Sources:" not in text
+
+
+def test_format_story_sources_line_joins_links():
+    s = story(article_ids=(1, 2), cited_ids=(1, 2))
+
+    text = format_story(s, [article(1, "BBC"), article(2, "Verge")], rank=1, topic_label="AI")
+
+    assert re.search(r"Sources: <a [^>]+>BBC</a> · <a [^>]+>Verge</a>", text)
+
+
+# --- truncation in format_story ----------------------------------------------------
+
+
+def visible(text):
+    """The text Telegram shows: tags removed (entities kept as-is; the tests use none)."""
+    return re.sub(r"<[^>]+>", "", text)
+
+
+def test_format_story_truncates_headline():
+    text = format_story(story(headline="word " * 200), [], rank=1, topic_label="AI")
+
+    first_line = visible(text.split("\n")[0])
+    assert first_line.endswith(ELLIPSIS)
+    assert len(first_line) <= len("1. ") + config.STORY_MAX_HEADLINE_CHARS
+
+
+def test_format_story_truncates_summary():
+    text = format_story(story(summary="lorem " * 1000), [], rank=1, topic_label="AI")
+
+    summary = text.split("\n\n")[1]
+    assert summary.endswith(ELLIPSIS)
+    assert len(summary) <= config.STORY_MAX_SUMMARY_CHARS
+
+
+def test_format_story_truncates_each_bullet_and_caps_their_number():
+    bullets = tuple(f"point{i} " + "blah " * 100 for i in range(config.STORY_MAX_BULLETS + 3))
+
+    text = format_story(story(agreements=bullets), [], rank=1, topic_label="AI")
+
+    lines = [line for line in text.split("\n") if line.startswith("• ")]
+    assert len(lines) == config.STORY_MAX_BULLETS
+    assert all(len(line) <= len("• ") + config.STORY_MAX_BULLET_CHARS for line in lines)
+    assert all(line.endswith(ELLIPSIS) for line in lines)
+
+
+def test_format_story_truncates_before_escaping_so_entities_stay_whole():
+    text = format_story(story(headline="&" * 500), [], rank=1, topic_label="AI")
+
+    first_line = text.split("\n")[0]
+    assert re.fullmatch(r"<b>1\. (&amp;)+…</b>", first_line)
+
+
+def test_format_story_at_every_cap_still_splits_into_valid_messages():
+    """At every cap at once the story is ~4.1k visible chars, over Telegram's limit: split_message must cope."""
+    s = story(
+        headline="h " * 500, summary="s " * 5000,
+        agreements=tuple("a " * 500 for _ in range(10)), differences=tuple("d " * 500 for _ in range(10)),
+        article_ids=tuple(range(1, 20)), cited_ids=tuple(range(1, 20)),
+    )
+    rows = [article(i, f"Outlet {i}", f"https://outlet{i}.example/" + "p" * 200) for i in range(1, 20)]
+
+    chunks = split_message(format_story(s, rows, rank=1, topic_label="AI"))
+
+    assert all(len(c) <= config.TELEGRAM_MAX_MESSAGE_CHARS for c in chunks)
+    for chunk in chunks:
+        assert_balanced(chunk)
+
+
+# --- agree / differ ----------------------------------------------------------------
+
+
+def test_format_story_without_bullets_has_no_agree_or_differ():
+    text = format_story(story(), [], rank=1, topic_label="AI")
+
+    assert "Agree" not in text
+    assert "Differ" not in text
+
+
+def test_format_story_only_agreements():
+    text = format_story(story(agreements=("same date",)), [], rank=1, topic_label="AI")
+
+    assert "<b>Agree</b>\n• same date" in text
+    assert "Differ" not in text
+
+
+def test_format_story_only_differences():
+    text = format_story(story(differences=("numbers differ",)), [], rank=1, topic_label="AI")
+
+    assert "<b>Differ</b>\n• numbers differ" in text
+    assert "Agree" not in text
+
+
+def test_format_story_agree_before_differ():
+    text = format_story(story(agreements=("a",), differences=("d",)), [], rank=1, topic_label="AI")
+
+    assert text.index("<b>Agree</b>") < text.index("<b>Differ</b>")
+
+
+# --- format_digest_header -------------------------------------------------------------
+
+
+def test_format_digest_header_with_stories():
+    text = format_digest_header("AI & Tech", date(2026, 12, 14), 3)
+
+    assert text.startswith("<b>AI &amp; Tech</b> · Monday 14 December 2026")
+    assert "Top 3 stories" in text
+
+
+def test_format_digest_header_singular():
+    assert "Top 1 story." in format_digest_header("AI", date(2026, 12, 14), 1)
+
+
+def test_format_digest_header_empty_topic_says_so():
+    text = format_digest_header("Science", date(2026, 12, 1), 0, window_hours=36)
+
+    assert text == "<b>Science</b> · Tuesday 1 December 2026\nNo stories in the last 36 h."
+
+
+def test_format_digest_header_empty_uses_config_window_by_default():
+    text = format_digest_header("Science", date(2026, 12, 1), 0)
+
+    assert f"No stories in the last {config.CLUSTER_WINDOW_HOURS:g} h." in text
+
+
+def test_format_digest_header_fractional_window():
+    assert "last 1.5 h" in format_digest_header("S", date(2026, 12, 1), 0, window_hours=1.5)
+
+
+# --- split_message ------------------------------------------------------------------
+
+
+TAG_RE = re.compile(r"<(/?)(\w+)[^>]*>")
+
+
+def assert_balanced(chunk):
+    """Every tag in ``chunk`` is closed, in order, inside the chunk."""
+    stack = []
+    for closing, name in TAG_RE.findall(chunk):
+        if closing:
+            assert stack and stack[-1] == name, chunk
+            stack.pop()
+        else:
+            stack.append(name)
+    assert stack == [], chunk
+
+
+def assert_no_split_entity(chunk):
+    for match in re.finditer("&", chunk):
+        assert re.match(r"&#?\w+;", chunk[match.start():]), chunk
+
+
+def squash(text):
+    return re.sub(r"\s+", "", text)
+
+
+def long_digest_text():
+    rows = [article(i, f"Outlet & Co {i}", f"https://outlet{i}.example/a?x=1&y=2") for i in range(1, 6)]
+    stories = [
+        format_story(
+            story(
+                id=k, rank=k, headline=f"Story <{k}> & friends", summary="Summary text & more. " * 15,
+                agreements=("they agree & concur",) * 2, differences=("they differ on <numbers>",),
+                article_ids=(1, 2, 3, 4, 5), cited_ids=(1, 2),
+            ),
+            rows, rank=k, topic_label="AI & Tech",
+        )
+        for k in range(1, 6)
+    ]
+    return "\n\n".join(stories)
+
+
+@pytest.mark.parametrize("limit", [150, 300, 700, 2000])
+def test_split_message_properties_on_realistic_text(limit):
+    text = long_digest_text()
+
+    chunks = split_message(text, limit)
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert 0 < len(chunk) <= limit
+        assert chunk == chunk.strip()
+        assert_balanced(chunk)
+        assert_no_split_entity(chunk)
+    assert squash("".join(chunks)) == squash(text)  # nothing lost or duplicated
+
+
+def test_split_message_short_text_is_one_stripped_chunk():
+    assert split_message("  <b>hi</b>  ", 100) == ["<b>hi</b>"]
+
+
+@pytest.mark.parametrize("text", ["", "   \n\n  "])
+def test_split_message_empty_text_gives_no_chunks(text):
+    assert split_message(text, 100) == []
+
+
+def test_split_message_default_limit_is_telegrams():
+    text = "word " * 2000
+
+    chunks = split_message(text)
+
+    assert all(len(c) <= config.TELEGRAM_MAX_MESSAGE_CHARS for c in chunks)
+    assert len(chunks) == 3
+
+
+def test_split_message_prefers_paragraph_breaks():
+    para1, para2 = "a " * 20 + "end1.", "b " * 20 + "end2."
+
+    chunks = split_message(f"{para1}\n\n{para2}", 60)
+
+    assert chunks == [para1, para2]
+
+
+def test_split_message_prefers_line_break_over_space():
+    line1, line2 = "x " * 10 + "eol", "y " * 10 + "eol"
+
+    chunks = split_message(f"{line1}\n{line2} tail", 40)
+
+    assert chunks[0] == line1
+
+
+def test_split_message_never_cuts_inside_an_element():
+    text = "intro " * 5 + "<b>" + "bold words " * 4 + "</b>" + " outro" * 5
+
+    for chunk in split_message(text, 60):
+        assert len(chunk) <= 60
+        assert_balanced(chunk)
+    assert "<b>" + "bold words " * 4 + "</b>" in split_message(text, 60)[1]
+
+
+def test_split_message_element_longer_than_limit_drops_markup():
+    text = "<b>" + "bold " * 40 + "</b>\n\n" + '<a href="https://e.com">link text</a>'
+
+    chunks = split_message(text, 50)
+
+    assert all(len(c) <= 50 for c in chunks)
+    assert all("<" not in c for c in chunks)  # markup dropped from there on
+    assert squash("".join(chunks)) == squash(re.sub(r"<[^>]+>", "", text))
+
+
+def test_split_message_keeps_markup_before_an_oversized_element():
+    text = "<i>small part</i>\n\n<b>" + "bold " * 40 + "</b>"
+
+    chunks = split_message(text, 50)
+
+    assert chunks[0] == "<i>small part</i>"
+    assert all("<" not in c for c in chunks[1:])
+
+
+def test_split_message_word_longer_than_limit_is_cut():
+    text = "a" * 250 + " end"
+
+    chunks = split_message(text, 60)
+
+    assert all(0 < len(c) <= 60 for c in chunks)
+    assert squash("".join(chunks)) == squash(text)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 5])
+def test_split_message_tiny_limits_terminate_and_fit(limit):
+    text = "abc defgh <b>ij</b> k"
+
+    chunks = split_message(text, limit)
+
+    assert all(0 < len(c) <= limit for c in chunks)
+    assert squash("".join(chunks)) == squash(re.sub(r"<[^>]+>", "", text))

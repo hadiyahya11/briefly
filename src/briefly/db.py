@@ -1,4 +1,4 @@
-"""SQLite storage for articles (later milestones add clusters, digests and chat history).
+"""SQLite storage: articles, digests and the Telegram messages that show their stories.
 
 Design notes:
 
@@ -27,7 +27,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 
 from briefly import config
@@ -80,6 +80,18 @@ CREATE TABLE IF NOT EXISTS digest_story_articles (
     cited       INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (story_id, article_id)
 );
+
+-- Milestone 4: which Telegram message shows which story, so a reply to a
+-- story message can be answered from that story's articles. Message ids are
+-- only unique within a chat, hence the composite key.
+CREATE TABLE IF NOT EXISTS story_messages (
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    story_id    INTEGER NOT NULL REFERENCES digest_stories (id) ON DELETE CASCADE,
+    sent_at     TEXT    NOT NULL,            -- ISO-8601 UTC
+    PRIMARY KEY (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_story_messages_story ON story_messages (story_id);
 """
 
 
@@ -344,20 +356,10 @@ def insert_digest_story(
     return story_id
 
 
-def get_latest_digest(conn: sqlite3.Connection, topic: str) -> StoredDigest | None:
-    """The most recent digest of ``topic`` with its stories and article ids, or None.
-
-    "Most recent" is by ``created_at``, then by id (two digests in the same
-    second: the later insert wins).
-    """
-    head = conn.execute(
-        "SELECT * FROM digests WHERE topic = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-        (topic,),
-    ).fetchone()
-    if head is None:
-        return None
+def _load_stories(conn: sqlite3.Connection, digest_id: int) -> tuple[StoredStory, ...]:
+    """The stories of one digest in rank order, each with its article ids (cluster order)."""
     story_rows = conn.execute(
-        "SELECT * FROM digest_stories WHERE digest_id = ? ORDER BY rank", (head["id"],)
+        "SELECT * FROM digest_stories WHERE digest_id = ? ORDER BY rank", (digest_id,)
     ).fetchall()
     links: dict[int, list[sqlite3.Row]] = {row["id"]: [] for row in story_rows}
     for link in conn.execute(
@@ -368,10 +370,10 @@ def get_latest_digest(conn: sqlite3.Connection, topic: str) -> StoredDigest | No
         WHERE ds.digest_id = ?
         ORDER BY dsa.rowid
         """,
-        (head["id"],),
+        (digest_id,),
     ):
         links[link["story_id"]].append(link)
-    stories = tuple(
+    return tuple(
         StoredStory(
             id=row["id"],
             rank=row["rank"],
@@ -384,10 +386,124 @@ def get_latest_digest(conn: sqlite3.Connection, topic: str) -> StoredDigest | No
         )
         for row in story_rows
     )
+
+
+def _load_digest(conn: sqlite3.Connection, head: sqlite3.Row | None) -> StoredDigest | None:
+    """A ``StoredDigest`` from its ``digests`` row (None stays None)."""
+    if head is None:
+        return None
     return StoredDigest(
         id=head["id"],
         topic=head["topic"],
         created_at=datetime.fromisoformat(head["created_at"]),
         model=head["model"],
-        stories=stories,
+        stories=_load_stories(conn, head["id"]),
+    )
+
+
+def get_latest_digest(conn: sqlite3.Connection, topic: str) -> StoredDigest | None:
+    """The most recent digest of ``topic`` with its stories and article ids, or None.
+
+    "Most recent" is by ``created_at``, then by id (two digests in the same
+    second: the later insert wins).
+    """
+    head = conn.execute(
+        "SELECT * FROM digests WHERE topic = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        (topic,),
+    ).fetchone()
+    return _load_digest(conn, head)
+
+
+def local_day_bounds(day: date, tz: tzinfo) -> tuple[datetime, datetime]:
+    """``[start, end)`` of the calendar ``day`` in ``tz``, as aware UTC datetimes.
+
+    Built from local midnights rather than "start + 24 h", so the 23 h and
+    25 h days of a DST change are handled by ``zoneinfo``.
+    """
+    start = datetime.combine(day, time(0), tzinfo=tz)
+    end = datetime.combine(day + timedelta(days=1), time(0), tzinfo=tz)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def get_digest_for_day(conn: sqlite3.Connection, topic: str, day: date, tz: tzinfo) -> StoredDigest | None:
+    """The latest digest of ``topic`` created during the local calendar ``day`` in ``tz``, or None.
+
+    The bot uses it to answer "was today's digest already built?": the day is
+    the user's (``DIGEST_TIMEZONE``), not UTC, so a digest built at 00:30 in
+    Paris counts for that Paris day even though it's still the previous day in
+    UTC. ``created_at`` strings are UTC ISO-8601, so the range compares as text.
+    """
+    start, end = local_day_bounds(day, tz)
+    head = conn.execute(
+        """
+        SELECT * FROM digests
+        WHERE topic = ? AND created_at >= ? AND created_at < ?
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (topic, to_utc_iso(start), to_utc_iso(end)),
+    ).fetchone()
+    return _load_digest(conn, head)
+
+
+# --- Telegram story messages (Milestone 4) ---------------------------------
+
+
+@dataclass(frozen=True)
+class SentStory:
+    """The story a Telegram message shows, with what a chat about it needs.
+
+    ``story.article_ids`` is the whole cluster (the chat answers from all of
+    it), ``story.cited_ids`` the sources shown; ``topic`` scopes the archive
+    search, and ``digest_created_at`` dates the story.
+    """
+
+    chat_id: int
+    message_id: int
+    topic: str
+    digest_id: int
+    digest_created_at: datetime
+    story: StoredStory
+
+
+def save_story_message(
+    conn: sqlite3.Connection, *, chat_id: int, message_id: int, story_id: int, sent_at: datetime
+) -> None:
+    """Record that ``message_id`` in ``chat_id`` shows ``story_id``. Doesn't commit.
+
+    A long story split over several messages is recorded once per message, so
+    replying to any part works. ``INSERT OR REPLACE``: message ids are unique
+    within a chat, so a repeat can only be the same message recorded again.
+    """
+    conn.execute(
+        "INSERT OR REPLACE INTO story_messages (chat_id, message_id, story_id, sent_at) VALUES (?, ?, ?, ?)",
+        (chat_id, message_id, story_id, to_utc_iso(sent_at)),
+    )
+
+
+def get_story_for_message(conn: sqlite3.Connection, chat_id: int, message_id: int) -> SentStory | None:
+    """The story shown by ``message_id`` in ``chat_id``, with its cluster's article ids; None if unknown.
+
+    None means the message isn't a story message (a header, a help text, or
+    one sent before the bot recorded messages).
+    """
+    row = conn.execute(
+        """
+        SELECT sm.story_id, d.id AS digest_id, d.topic, d.created_at
+        FROM story_messages AS sm
+        JOIN digest_stories AS ds ON ds.id = sm.story_id
+        JOIN digests AS d ON d.id = ds.digest_id
+        WHERE sm.chat_id = ? AND sm.message_id = ?
+        """,
+        (chat_id, message_id),
+    ).fetchone()
+    if row is None:
+        return None
+    story = next(s for s in _load_stories(conn, row["digest_id"]) if s.id == row["story_id"])
+    return SentStory(
+        chat_id=chat_id,
+        message_id=message_id,
+        topic=row["topic"],
+        digest_id=row["digest_id"],
+        digest_created_at=datetime.fromisoformat(row["created_at"]),
+        story=story,
     )

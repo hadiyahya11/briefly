@@ -157,6 +157,55 @@ def test_get_client_accepts_str_path(tmp_path):
     assert (tmp_path / "q").is_dir()
 
 
+
+@pytest.mark.parametrize("path", [":memory:", "folder"])
+@pytest.mark.parametrize("any_thread", [False, True])
+def test_get_client_passes_any_thread_as_check_same_thread_switch(monkeypatch, tmp_path, path, any_thread):
+    seen = {}
+
+    class SpyClient:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(store, "QdrantClient", SpyClient)
+
+    store.get_client(path if path == ":memory:" else tmp_path / path, any_thread=any_thread)
+
+    assert seen["force_disable_check_same_thread"] is any_thread
+
+
+def test_get_client_defaults_to_same_thread_only(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(store, "QdrantClient", lambda **kwargs: seen.update(kwargs))
+
+    store.get_client(tmp_path / "q")
+
+    assert seen["force_disable_check_same_thread"] is False
+
+
+def test_get_client_any_thread_folder_client_usable_from_another_thread(tmp_path):
+    """The bot creates the client on the event loop and uses it from worker threads."""
+    import threading
+
+    qdrant = store.get_client(tmp_path / "q", any_thread=True)
+    errors, results = [], []
+
+    def worker():
+        try:
+            store.ensure_collection(qdrant)
+            results.append(qdrant.count(config.COLLECTION, exact=True).count)
+        except Exception as exc:  # surfaced by the asserts below
+            errors.append(exc)
+
+    try:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=30)
+    finally:
+        qdrant.close()
+    assert errors == []
+    assert results == [0]
+
 # --- ensure_collection -------------------------------------------------------
 
 

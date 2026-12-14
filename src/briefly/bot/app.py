@@ -1,0 +1,569 @@
+"""The Telegram bot: handlers, scheduled jobs and the ``Application`` that ties them together.
+
+One process does everything: python-telegram-bot (PTB) long-polls Telegram
+for updates (no public URL needed) and its ``JobQueue`` runs
+
+* ``ingest_job`` every ``INGEST_EVERY_HOURS`` (first run shortly after start
+  if ``RUN_INGEST_ON_START``): fetch feeds, then embed new articles;
+* ``digest_job`` every day at ``DIGEST_SEND_TIME`` in ``DIGEST_TIMEZONE``:
+  today's digest of every topic, sent to every allowed chat.
+
+A digest is sent as a header message and then **one message per story**,
+and each story message id is saved in ``story_messages``, so a reply to a
+story can later be answered from that story's articles.
+
+Concurrency design
+------------------
+PTB runs handlers and jobs as coroutines on one asyncio event loop. Anything
+blocking would freeze the bot (no replies while an ingest runs), so:
+
+* **Blocking work runs in threads.** Ingest, embedding, clustering, the
+  Gemini call and every SQLite access go through ``asyncio.to_thread`` and
+  the synchronous functions in ``pipeline.py``.
+* **SQLite: one short-lived connection per unit of work**, opened and closed
+  inside the worker thread (``pipeline.open_db``). A sqlite3 connection must
+  stay in the thread that created it, and ``to_thread`` may use a different
+  pool thread each time, so no connection is ever kept or shared.
+* **Qdrant: one client per process, behind a lock.** Local Qdrant locks its
+  folder, so the bot creates a single client in ``post_init`` and closes it
+  in ``post_shutdown``. Local mode isn't thread-safe (plain numpy arrays and
+  dicts, one sqlite3 connection, no internal locking), so every call goes
+  through ``pipeline.LockedQdrant`` and one ``threading.Lock``
+  (``BotState.qdrant_lock``, in ``application.bot_data``). The client is
+  opened with ``any_thread=True`` because the worker threads aren't the one
+  that created it.
+* **No overlapping runs.** ``ingest_lock`` (an ``asyncio.Lock``): an ingest
+  still running when the next one fires is skipped and logged (APScheduler's
+  default ``max_instances=1`` would also skip it; the lock makes it explicit
+  and visible). ``digest_lock``: only one digest build/send at a time, so a
+  ``/digest`` during the daily digest waits for it and then re-sends the
+  digest just built instead of paying a second LLM call.
+* **Slow handlers don't block the others.** PTB processes updates one at a
+  time by default (``concurrent_updates=1``), so a ``/digest`` building for
+  minutes (or waiting on ``digest_lock``) would hold up every other update.
+  Its handler is registered with ``block=False``, so it runs as a background
+  task and ``/help`` etc. still answer meanwhile (step 2's reply handler will
+  do the same). The access gate (group -1) stays blocking: it must finish
+  before any other handler sees the update.
+* **Flood protection.** Messages of a burst (a digest is ~18) are spaced by
+  ``TELEGRAM_SEND_INTERVAL_SECONDS``, and a ``RetryAfter`` is waited out once.
+"""
+import asyncio
+import html
+import logging
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from qdrant_client import QdrantClient
+from telegram import BotCommand, LinkPreviewOptions, Update
+from telegram.constants import ChatType, ParseMode
+from telegram.error import RetryAfter, TelegramError
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    TypeHandler,
+    filters,
+)
+
+from briefly import config
+from briefly.bot import pipeline
+from briefly.bot.format import split_message
+from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
+from briefly.index.store import ensure_collection, get_client
+from briefly.llm.client import GeminiClient, LLMClient
+from briefly.sources import Topic, load_sources
+
+logger = logging.getLogger(__name__)
+
+STATE_KEY = "state"
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+GENERIC_ERROR = "Something went wrong, try again later."
+STORY_CHAT_SOON = "Chat about stories is coming soon."
+TEXT_HINT = "Send /digest for today's news, or reply to a story message to ask about it. /help lists the commands."
+
+
+@dataclass
+class BotState:
+    """Everything the handlers and jobs share, stored in ``application.bot_data[STATE_KEY]``.
+
+    ``qdrant`` and ``llm`` are created in ``post_init`` (not at build time),
+    so building the application never opens the Qdrant folder or needs an API
+    key; tests can build it and inspect the handlers offline.
+    """
+
+    db_path: Path
+    topics: list[Topic]
+    allowed_chat_ids: frozenset[int]
+    llm_factory: Callable[[], LLMClient]
+    qdrant_factory: Callable[[], QdrantClient]
+    clock: Callable[[], datetime]
+    tz: ZoneInfo
+    qdrant_lock: threading.Lock = field(default_factory=threading.Lock)
+    ingest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    digest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    qdrant_client: QdrantClient | None = None  # the real client, closed on shutdown
+    qdrant: LockedQdrant | None = None  # what the pipeline uses
+    llm: LLMClient | None = None
+
+    def topic(self, key: str) -> Topic | None:
+        return next((t for t in self.topics if t.key == key.lower()), None)
+
+
+def _state(context: ContextTypes.DEFAULT_TYPE) -> BotState:
+    return context.bot_data[STATE_KEY]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_send_time(value: str, tz: ZoneInfo) -> time:
+    """``"08:00"`` -> an aware ``time`` in ``tz`` (PTB's ``run_daily`` uses its tzinfo)."""
+    hours, minutes = (int(part) for part in value.split(":"))
+    return time(hours, minutes, tzinfo=tz)
+
+
+# --- sending ---------------------------------------------------------------
+
+
+async def send_html(bot, chat_id: int, text: str) -> list:
+    """Send ``text`` (split if over the limit) as HTML without link previews; return the messages.
+
+    On Telegram's flood limit (``RetryAfter``) it waits the time asked and
+    retries once; a second refusal propagates.
+    """
+    sent = []
+    for i, part in enumerate(split_message(text, config.TELEGRAM_MAX_MESSAGE_CHARS)):
+        if i:
+            await asyncio.sleep(config.TELEGRAM_SEND_INTERVAL_SECONDS)
+        try:
+            message = await bot.send_message(
+                chat_id, part, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
+            )
+        except RetryAfter as exc:
+            wait = exc.retry_after
+            seconds = wait.total_seconds() if isinstance(wait, timedelta) else float(wait)
+            logger.warning("chat %s: flood limit, retrying in %.0f s", chat_id, seconds)
+            await asyncio.sleep(seconds)
+            message = await bot.send_message(
+                chat_id, part, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW
+            )
+        sent.append(message)
+    return sent
+
+
+async def send_digest_messages(
+    bot, state: BotState, chat_id: int, messages: Sequence[OutgoingMessage]
+) -> int:
+    """Send a topic's messages to one chat, recording each story message; return how many were sent.
+
+    Records are saved even if a later message fails (``finally``), so the
+    stories that did arrive can be replied to.
+    """
+    records: list[tuple[int, int, int]] = []
+    count = 0
+    try:
+        for i, outgoing in enumerate(messages):
+            if i:  # space out the burst (Telegram throttles fast senders)
+                await asyncio.sleep(config.TELEGRAM_SEND_INTERVAL_SECONDS)
+            for message in await send_html(bot, chat_id, outgoing.text):
+                count += 1
+                if outgoing.story_id is not None:
+                    records.append((chat_id, message.message_id, outgoing.story_id))
+    finally:
+        if records:
+            await asyncio.to_thread(pipeline.record_story_messages, state.db_path, records, state.clock())
+    return count
+
+
+async def deliver_topic(
+    bot, state: BotState, topic: Topic, chat_ids: Sequence[int], *, notify_chat: int | None = None
+) -> bool:
+    """Today's digest of ``topic`` (re-sent if built, else built now) to every chat in ``chat_ids``.
+
+    ``notify_chat`` is the chat that asked (``/digest``): it gets a
+    "Building…" note before the LLM call and a short apology if it fails.
+    The daily job passes None and only logs. Returns False if the digest
+    couldn't be built. Callers hold ``state.digest_lock``.
+    """
+    now = state.clock()
+    day = now.astimezone(state.tz).date()
+    try:
+        digest = await asyncio.to_thread(pipeline.find_today_digest, state.db_path, topic.key, now, state.tz)
+        if digest is None:
+            if notify_chat is not None:
+                await bot.send_message(notify_chat, f"Building today's {topic.label} digest…")
+            digest = await asyncio.to_thread(
+                pipeline.build_today_digest, state.db_path, state.qdrant, state.llm, topic, now, state.tz
+            )
+        messages = await asyncio.to_thread(pipeline.load_digest_messages, state.db_path, digest, topic.label, day)
+    except Exception:
+        logger.exception("%s: digest could not be built", topic.key)
+        if notify_chat is not None:
+            await bot.send_message(
+                notify_chat, f"Couldn't build the {topic.label} digest right now, try again later."
+            )
+        return False
+
+    for chat_id in chat_ids:
+        try:
+            count = await send_digest_messages(bot, state, chat_id, messages)
+        except Exception:
+            # one chat failing (bot blocked, chat deleted, a DB error while
+            # recording) must not stop the other chats and topics
+            logger.exception("%s: sending the digest to chat %s failed", topic.key, chat_id)
+            continue
+        logger.info("%s: sent %d messages to chat %s", topic.key, count, chat_id)
+    return True
+
+
+# --- access control --------------------------------------------------------
+
+
+def _bot_username(context: ContextTypes.DEFAULT_TYPE) -> str | None:
+    """The bot's @username, or None before ``initialize`` (or with a stub bot in tests)."""
+    try:
+        return context.bot.username
+    except (RuntimeError, AttributeError):
+        return None
+
+
+def addressed_command(text: str | None, bot_username: str | None) -> str | None:
+    """The command name of ``text`` if it's meant for this bot, else None.
+
+    ``"/start"`` and ``"/start@ThisBot arg"`` give ``"start"``;
+    ``"/start@OtherBot"`` (another bot in the same group) and plain text give
+    None. With an unknown username, only commands without a mention count.
+    """
+    if not text or not text.startswith("/"):
+        return None
+    name, _, mention = text.split(maxsplit=1)[0][1:].partition("@")
+    if mention and (bot_username is None or mention.lower() != bot_username.lower()):
+        return None
+    return name.lower() or None
+
+
+async def access_gate(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Let allowed chats through; stop everything else (any update type) before other handlers.
+
+    Registered as a ``TypeHandler(Update, ...)`` in group -1, which runs
+    before every other group, so it sees every update (messages, callback
+    queries, ...) and a new handler can't forget the check;
+    ``ApplicationHandlerStop`` keeps a rejected update from going further.
+    The chat id is checked (the user id when an update has no chat; in a
+    private chat both are the same).
+
+    An unknown chat gets an answer only for ``/start`` in a private chat:
+    its chat id, so the owner can add it to ``ALLOWED_CHAT_IDS``. Anything
+    else (groups, other text) is dropped silently, so the bot can't be used
+    to spam a group.
+    """
+    if not isinstance(update, Update):
+        raise ApplicationHandlerStop
+    chat, user = update.effective_chat, update.effective_user
+    chat_id = chat.id if chat else (user.id if user else None)
+    if chat_id is not None and chat_id in _state(context).allowed_chat_ids:
+        return
+    logger.info("update from chat %s, not in ALLOWED_CHAT_IDS: ignored", chat_id)
+    message = update.effective_message
+    if (
+        chat is not None
+        and chat.type == ChatType.PRIVATE
+        and message is not None
+        and addressed_command(message.text, _bot_username(context)) == "start"
+    ):
+        await message.reply_text(f"This is a private bot. Your chat id is {chat.id}.")
+    raise ApplicationHandlerStop
+
+
+# --- commands --------------------------------------------------------------
+
+
+def help_text(state: BotState) -> str:
+    keys = ", ".join(t.key for t in state.topics)
+    return (
+        "<b>Briefly</b> sends a daily digest of the news. Articles about the same story from "
+        "several outlets are grouped, summarized once, and annotated with where the sources "
+        "agree or differ.\n\n"
+        "/digest: today's digest for every topic\n"
+        f"/digest &lt;topic&gt;: one topic ({html.escape(keys)})\n"
+        "/topics: the topics and how many feeds each has\n"
+        "/sources: the feeds of each topic\n"
+        "/help: this message\n\n"
+        f"The digest arrives every day at {config.DIGEST_SEND_TIME} ({html.escape(config.DIGEST_TIMEZONE)}). "
+        "Reply to a story message to ask about that story."
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/start and /help: what the bot does and its commands."""
+    await update.effective_message.reply_text(help_text(_state(context)), parse_mode=ParseMode.HTML)
+
+
+async def topics_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/topics: one line per topic with its key and feed count."""
+    lines = [
+        f"<b>{html.escape(t.label)}</b> (<code>{html.escape(t.key)}</code>): {len(t.feeds)} feeds"
+        for t in _state(context).topics
+    ]
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def sources_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/sources: every feed of every topic, as outlet names."""
+    blocks = []
+    for t in _state(context).topics:
+        names = "\n".join(f"• {html.escape(feed.name)}" for feed in t.feeds)
+        blocks.append(f"<b>{html.escape(t.label)}</b>\n{names}")
+    await send_html(context.bot, update.effective_chat.id, "\n\n".join(blocks))
+
+
+async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/digest [topic]: send today's digest, building it first if it doesn't exist yet."""
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    if context.args:
+        topic = state.topic(context.args[0])
+        if topic is None:
+            keys = ", ".join(t.key for t in state.topics)
+            await update.effective_message.reply_text(f"Unknown topic. Try one of: {keys}.")
+            return
+        topics = [topic]
+    else:
+        topics = state.topics
+
+    if state.digest_lock.locked():
+        await update.effective_message.reply_text("A digest is being built right now; yours follows when it's ready.")
+    async with state.digest_lock:
+        for topic in topics:
+            await deliver_topic(context.bot, state, topic, [chat_id], notify_chat=chat_id)
+
+
+async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Plain text: a reply to a story message gets a placeholder (step 2: RAG chat), anything else a hint."""
+    message = update.effective_message
+    replied = message.reply_to_message
+    if replied is not None:
+        state = _state(context)
+        sent = await asyncio.to_thread(pipeline.lookup_story, state.db_path, message.chat_id, replied.message_id)
+        if sent is not None:
+            logger.info("chat %s: reply to story %s", message.chat_id, sent.story.id)
+            await message.reply_text(STORY_CHAT_SOON)
+            return
+    await message.reply_text(TEXT_HINT)
+
+
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A command we don't have; ignored if it's addressed to another bot (``/cmd@OtherBot`` in a group)."""
+    message = update.effective_message
+    if addressed_command(message.text, _bot_username(context)) is None:
+        return
+    await message.reply_text("Unknown command. /help lists what I can do.")
+
+
+# --- jobs ------------------------------------------------------------------
+
+
+async def ingest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fetch new articles and index them (in a thread); skipped if the previous run isn't done."""
+    state = _state(context)
+    if state.ingest_lock.locked():
+        logger.warning("ingest job: the previous run is still going, this run is skipped")
+        return
+    async with state.ingest_lock:
+        logger.info("ingest job: started")
+        try:
+            report = await asyncio.to_thread(
+                pipeline.ingest_and_index, state.db_path, state.qdrant, state.topics
+            )
+        except Exception:
+            logger.exception("ingest job failed")
+            return
+        logger.info(
+            "ingest job: %d new articles (%d duplicates, %d without text), %d indexed",
+            report.new, report.duplicate, report.no_text, report.indexed,
+        )
+
+
+async def digest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The daily digest: every topic, built if needed (one LLM call each), sent to every allowed chat.
+
+    Topics are handled one after the other (build, then send), so the first
+    topic arrives while the next one is being written.
+    """
+    state = _state(context)
+    chat_ids = sorted(state.allowed_chat_ids)
+    if not chat_ids:
+        logger.warning("digest job: no allowed chats, nothing to send")
+        return
+    if state.digest_lock.locked():
+        logger.info("digest job: waiting for a digest being built by a command")
+    async with state.digest_lock:
+        results = [await deliver_topic(context.bot, state, topic, chat_ids) for topic in state.topics]
+    logger.info("digest job: %d/%d topics sent to %d chats", sum(results), len(results), len(chat_ids))
+
+
+# --- errors and lifecycle --------------------------------------------------
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log any exception from a handler or job with context; tell the user, without details.
+
+    PTB calls this instead of crashing, so the bot keeps polling. The reply
+    is generic on purpose: an exception message can contain internals.
+    """
+    chat_id = update.effective_chat.id if isinstance(update, Update) and update.effective_chat else None
+    update_id = update.update_id if isinstance(update, Update) else None
+    job = context.job.name if context.job else None
+    logger.error("error (update %s, chat %s, job %s)", update_id, chat_id, job, exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message is not None:
+        try:
+            await update.effective_message.reply_text(GENERIC_ERROR)
+        except TelegramError:
+            logger.warning("could not send the error reply to chat %s", chat_id)
+
+
+async def post_init(application: Application) -> None:
+    """Open the shared resources once the event loop runs: DB schema, the Qdrant client, the LLM."""
+    state: BotState = application.bot_data[STATE_KEY]
+    await asyncio.to_thread(pipeline.init_database, state.db_path)
+    state.qdrant_client = state.qdrant_factory()
+    state.qdrant = LockedQdrant(state.qdrant_client, state.qdrant_lock)
+    # create the collection now, once, so two jobs can't race to create it
+    await asyncio.to_thread(ensure_collection, state.qdrant)
+    state.llm = state.llm_factory()
+    try:  # the "/" menu in Telegram clients; cosmetic, so a failure is only logged
+        await application.bot.set_my_commands(
+            [
+                BotCommand("digest", "Today's digest (all topics, or /digest <topic>)"),
+                BotCommand("topics", "Topics and their feed counts"),
+                BotCommand("sources", "Feeds per topic"),
+                BotCommand("help", "What this bot does"),
+            ]
+        )
+    except TelegramError:
+        logger.warning("could not set the bot's command menu", exc_info=True)
+    logger.info("bot ready: %d topics, %d allowed chats", len(state.topics), len(state.allowed_chat_ids))
+
+
+async def post_shutdown(application: Application) -> None:
+    """Close the Qdrant client (releases the storage folder lock).
+
+    Closed through the proxy, so it waits for a Qdrant call still running in
+    a worker thread instead of closing the storage under it.
+    """
+    state: BotState = application.bot_data[STATE_KEY]
+    if state.qdrant is not None:
+        await asyncio.to_thread(state.qdrant.close)
+        state.qdrant_client = state.qdrant = None
+
+
+def schedule_jobs(application: Application, state: BotState) -> None:
+    """Register the repeating ingest job and the daily digest job."""
+    interval = timedelta(hours=config.INGEST_EVERY_HOURS)
+    first = timedelta(seconds=config.INGEST_FIRST_DELAY_SECONDS) if config.RUN_INGEST_ON_START else interval
+    application.job_queue.run_repeating(ingest_job, interval=interval, first=first, name="ingest")
+    send_at = parse_send_time(config.DIGEST_SEND_TIME, state.tz)
+    application.job_queue.run_daily(digest_job, time=send_at, name="daily-digest")
+
+
+def build_application(
+    token: str,
+    *,
+    allowed_chat_ids: Sequence[int] | frozenset[int] | set[int],
+    db_path: Path = config.DB_PATH,
+    topics: list[Topic] | None = None,
+    llm_factory: Callable[[], LLMClient] = GeminiClient,
+    qdrant_factory: Callable[[], QdrantClient] = lambda: get_client(any_thread=True),
+    clock: Callable[[], datetime] = _utc_now,
+    with_jobs: bool = True,
+) -> Application:
+    """The configured bot, not yet started (``run_polling`` starts it).
+
+    Building makes no network call and opens nothing: the token is only used
+    once polling starts, and Qdrant/the LLM are created in ``post_init``.
+    The factories, ``db_path``, ``topics`` and ``clock`` are injectable so
+    tests can run handlers with fakes.
+    """
+    allowed = frozenset(allowed_chat_ids)
+    state = BotState(
+        db_path=db_path,
+        topics=topics if topics is not None else load_sources(),
+        allowed_chat_ids=allowed,
+        llm_factory=llm_factory,
+        qdrant_factory=qdrant_factory,
+        clock=clock,
+        tz=ZoneInfo(config.DIGEST_TIMEZONE),
+    )
+    application = (
+        Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
+    )
+    application.bot_data[STATE_KEY] = state
+
+    # group -1 runs first, for every update type: unknown chats are stopped there
+    application.add_handler(TypeHandler(Update, access_gate), group=-1)
+    application.add_handler(CommandHandler(["start", "help"], help_command))
+    application.add_handler(CommandHandler("topics", topics_command))
+    application.add_handler(CommandHandler("sources", sources_command))
+    # block=False: a build can take minutes; other updates keep being handled meanwhile
+    application.add_handler(CommandHandler("digest", digest_command, block=False))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message))
+    application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
+    application.add_error_handler(on_error)
+
+    if with_jobs:
+        schedule_jobs(application, state)
+    return application
+
+
+# --- setup mode ------------------------------------------------------------
+
+
+async def chat_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/start in setup mode: tell the user their chat id, nothing else."""
+    chat_id = update.effective_chat.id
+    logger.info("setup mode: /start from chat %s", chat_id)
+    await update.effective_message.reply_text(
+        f"Your chat id is {chat_id}. Add it to ALLOWED_CHAT_IDS in .env and restart the bot."
+    )
+
+
+def build_setup_application(token: str) -> Application:
+    """A bot that only answers /start with the chat id (``--allow-any``, to find your id).
+
+    No database, Qdrant, LLM or jobs: it exists only for the first setup.
+    """
+    application = Application.builder().token(token).build()
+    application.add_handler(CommandHandler("start", chat_id_command))
+    return application
+
+
+# --- logging ---------------------------------------------------------------
+
+
+class RedactingFormatter(logging.Formatter):
+    """A log formatter that replaces the bot token with ``<TOKEN>`` everywhere, tracebacks included.
+
+    Telegram API URLs embed the token (``https://api.telegram.org/bot<TOKEN>/getUpdates``),
+    and an HTTP error message or traceback can quote the URL. Quieting httpx
+    removes the per-request INFO lines; this catches whatever is left.
+    """
+
+    def __init__(self, fmt: str, secret: str | None) -> None:
+        super().__init__(fmt)
+        self._secret = secret
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        if self._secret:
+            # also the URL-encoded form (the ":" in "123:ABC" can appear as %3A)
+            for variant in (self._secret, self._secret.replace(":", "%3A")):
+                text = text.replace(variant, "<TOKEN>")
+        return text

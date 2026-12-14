@@ -603,3 +603,214 @@ def test_articles_in_window_ties_on_published_at_ordered_by_id(conn):
     tied = [row["id"] for row in rows[1:]]
     assert tied == sorted(tied)
     assert len(tied) == 4
+
+
+# --- local days and Telegram story messages (Milestone 4) ------------------------
+
+from datetime import date  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+PARIS = ZoneInfo("Europe/Paris")
+UTC = timezone.utc
+
+
+def utc(*args):
+    return datetime(*args, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "day, start, end, hours",
+    [
+        (date(2026, 12, 14), utc(2026, 12, 13, 23), utc(2026, 12, 14, 23), 24),  # winter, UTC+1
+        (date(2026, 7, 14), utc(2026, 7, 13, 22), utc(2026, 7, 14, 22), 24),  # summer, UTC+2
+        (date(2026, 3, 29), utc(2026, 3, 28, 23), utc(2026, 3, 29, 22), 23),  # clocks go forward
+        (date(2026, 10, 25), utc(2026, 10, 24, 22), utc(2026, 10, 25, 23), 25),  # clocks go back
+    ],
+)
+def test_local_day_bounds_paris(day, start, end, hours):
+    bounds = db.local_day_bounds(day, PARIS)
+
+    assert bounds == (start, end)
+    assert bounds[1] - bounds[0] == timedelta(hours=hours)
+    assert all(b.utcoffset() == timedelta(0) for b in bounds)
+
+
+def test_local_day_bounds_utc_is_plain_midnights():
+    assert db.local_day_bounds(date(2026, 12, 14), UTC) == (utc(2026, 12, 14), utc(2026, 12, 15))
+
+
+def test_local_day_bounds_consecutive_days_touch():
+    _, end = db.local_day_bounds(date(2026, 10, 25), PARIS)
+    start, _ = db.local_day_bounds(date(2026, 10, 26), PARIS)
+
+    assert end == start
+
+
+def test_init_db_creates_story_messages_table(conn):
+    row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='story_messages'").fetchone()
+
+    assert row is not None
+
+
+@pytest.mark.parametrize(
+    "created_at, expected_day",
+    [
+        (utc(2026, 12, 13, 23, 30), date(2026, 12, 14)),  # 00:30 in Paris: already the 14th there
+        (utc(2026, 12, 13, 23, 0), date(2026, 12, 14)),  # exactly local midnight: start is inclusive
+        (utc(2026, 12, 13, 22, 59, 59), date(2026, 12, 13)),  # 23:59:59 in Paris
+        (utc(2026, 12, 14, 22, 59, 59), date(2026, 12, 14)),
+    ],
+)
+def test_get_digest_for_day_uses_local_calendar_day(conn, created_at, expected_day):
+    digest_id = new_digest(conn, created_at=created_at)
+
+    assert db.get_digest_for_day(conn, "ai", expected_day, PARIS).id == digest_id
+    other = expected_day + timedelta(days=1 if expected_day == date(2026, 12, 13) else -1)
+    assert db.get_digest_for_day(conn, "ai", other, PARIS) is None
+
+
+def test_get_digest_for_day_end_is_exclusive(conn):
+    new_digest(conn, created_at=utc(2026, 12, 14, 23, 0))  # 00:00 on the 15th in Paris
+
+    assert db.get_digest_for_day(conn, "ai", date(2026, 12, 14), PARIS) is None
+
+
+def test_get_digest_for_day_latest_of_the_day_wins(conn):
+    new_digest(conn, created_at=utc(2026, 12, 14, 7), model="morning")
+    new_digest(conn, created_at=utc(2026, 12, 14, 18), model="evening")
+    new_digest(conn, created_at=utc(2026, 12, 15, 7), model="tomorrow")
+
+    assert db.get_digest_for_day(conn, "ai", date(2026, 12, 14), PARIS).model == "evening"
+
+
+def test_get_digest_for_day_filters_topic(conn):
+    new_digest(conn, topic="science", created_at=utc(2026, 12, 14, 9))
+
+    assert db.get_digest_for_day(conn, "ai", date(2026, 12, 14), PARIS) is None
+
+
+def test_get_digest_for_day_loads_stories(conn):
+    a, b = add_articles(conn, 2)
+    digest_id = new_digest(conn, created_at=utc(2026, 12, 14, 9))
+    new_story(conn, digest_id, rank=1, article_ids=[a, b], cited_ids=[b], agreements=["x"])
+
+    (story,) = db.get_digest_for_day(conn, "ai", date(2026, 12, 14), PARIS).stories
+
+    assert (story.headline, story.article_ids, story.cited_ids, story.agreements) == ("H1", (a, b), (b,), ("x",))
+
+
+def test_get_digest_for_day_on_dst_day_covers_25_hours(conn):
+    last_hour = new_digest(conn, created_at=utc(2026, 10, 25, 22, 30))  # 23:30 in Paris (UTC+1)
+
+    assert db.get_digest_for_day(conn, "ai", date(2026, 10, 25), PARIS).id == last_hour
+
+
+def test_get_latest_digest_ignores_the_day(conn):
+    """The refactor kept get_latest_digest: newest overall, even if it isn't today's."""
+    old = new_digest(conn, created_at=utc(2026, 12, 1, 9))
+
+    assert db.get_latest_digest(conn, "ai").id == old
+    assert db.get_digest_for_day(conn, "ai", date(2026, 12, 14), PARIS) is None
+
+
+def story_with_message(conn, *, chat_id=42, message_id=7, created_at=PUBLISHED):
+    """A digest with one 3-article story (2 cited) shown by one recorded message."""
+    a, b, c = add_articles(conn, 3)
+    digest_id = new_digest(conn, topic="science", created_at=created_at)
+    story_id = new_story(conn, digest_id, article_ids=[c, a, b], cited_ids=[a, b])
+    db.save_story_message(conn, chat_id=chat_id, message_id=message_id, story_id=story_id, sent_at=PUBLISHED)
+    conn.commit()
+    return digest_id, story_id, (a, b, c)
+
+
+def test_story_message_round_trip(conn):
+    digest_id, story_id, (a, b, c) = story_with_message(conn)
+
+    sent = db.get_story_for_message(conn, 42, 7)
+
+    assert isinstance(sent, db.SentStory)
+    assert (sent.chat_id, sent.message_id, sent.topic, sent.digest_id) == (42, 7, "science", digest_id)
+    assert sent.digest_created_at == PUBLISHED
+    assert sent.story.id == story_id
+    assert sent.story.article_ids == (c, a, b)  # the whole cluster, in cluster order
+    assert sent.story.cited_ids == (a, b)
+
+
+def test_get_story_for_message_picks_the_right_story_of_a_digest(conn):
+    a, b = add_articles(conn, 2)
+    digest_id = new_digest(conn)
+    first = new_story(conn, digest_id, rank=1, article_ids=[a], cited_ids=[a])
+    second = new_story(conn, digest_id, rank=2, article_ids=[b], cited_ids=[b])
+    db.save_story_message(conn, chat_id=1, message_id=10, story_id=first, sent_at=PUBLISHED)
+    db.save_story_message(conn, chat_id=1, message_id=11, story_id=second, sent_at=PUBLISHED)
+
+    assert db.get_story_for_message(conn, 1, 11).story.headline == "H2"
+    assert db.get_story_for_message(conn, 1, 10).story.headline == "H1"
+
+
+def test_get_story_for_message_unknown_is_none(conn):
+    story_with_message(conn)
+
+    assert db.get_story_for_message(conn, 42, 999) is None
+
+
+def test_get_story_for_message_is_scoped_to_the_chat(conn):
+    story_with_message(conn, chat_id=42, message_id=7)
+
+    assert db.get_story_for_message(conn, 43, 7) is None
+
+
+def test_save_story_message_stores_sent_at_as_utc(conn):
+    _, story_id, _ = story_with_message(conn)
+    paris_time = datetime(2026, 12, 14, 9, 0, tzinfo=PARIS)
+
+    db.save_story_message(conn, chat_id=1, message_id=1, story_id=story_id, sent_at=paris_time)
+
+    row = conn.execute("SELECT sent_at FROM story_messages WHERE chat_id = 1").fetchone()
+    assert row["sent_at"] == "2026-12-14T08:00:00+00:00"
+
+
+def test_save_story_message_rejects_naive_datetime(conn):
+    _, story_id, _ = story_with_message(conn)
+
+    with pytest.raises(ValueError):
+        db.save_story_message(conn, chat_id=1, message_id=1, story_id=story_id, sent_at=datetime(2026, 1, 1))
+
+
+def test_save_story_message_same_message_again_replaces(conn):
+    _, story_id, _ = story_with_message(conn, chat_id=42, message_id=7)
+    other = new_story(conn, new_digest(conn), headline="other")
+
+    db.save_story_message(conn, chat_id=42, message_id=7, story_id=other, sent_at=PUBLISHED)
+
+    assert conn.execute("SELECT COUNT(*) FROM story_messages").fetchone()[0] == 1
+    assert db.get_story_for_message(conn, 42, 7).story.id == other
+
+
+def test_save_story_message_unknown_story_rejected(conn):
+    with pytest.raises(sqlite3.IntegrityError):
+        db.save_story_message(conn, chat_id=1, message_id=1, story_id=999, sent_at=PUBLISHED)
+
+
+def test_save_story_message_does_not_commit(tmp_path):
+    path = tmp_path / "t.sqlite"
+    conn = db.connect(path)
+    db.init_db(conn)
+    _, story_id, _ = story_with_message(conn)
+    db.save_story_message(conn, chat_id=1, message_id=99, story_id=story_id, sent_at=PUBLISHED)
+    other = db.connect(path)
+    try:
+        assert db.get_story_for_message(other, 1, 99) is None
+    finally:
+        other.close()
+        conn.close()
+
+
+def test_deleting_digest_cascades_to_story_messages(conn):
+    digest_id, _, _ = story_with_message(conn)
+
+    with conn:
+        conn.execute("DELETE FROM digests WHERE id = ?", (digest_id,))
+
+    assert conn.execute("SELECT COUNT(*) FROM story_messages").fetchone()[0] == 0
+    assert db.get_story_for_message(conn, 42, 7) is None

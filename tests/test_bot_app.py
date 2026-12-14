@@ -1,0 +1,885 @@
+"""Tests for briefly.bot.app: handlers and jobs called directly with a stub bot and fake contexts.
+
+No network: the bot is a ``StubBot`` that records calls, updates are built
+offline with ``Update.de_json``, the LLM is a FakeLLM and clustering is patched.
+``asyncio.sleep`` is patched (and recorded) so flood-protection pauses cost nothing.
+"""
+import asyncio
+import logging
+import threading
+from datetime import time, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.error import RetryAfter, TelegramError
+from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler, TypeHandler
+
+from briefly import config, db
+from briefly.bot import app, pipeline
+from briefly.bot.app import STATE_KEY, BotState
+from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
+from briefly.digest.digest import fake_digest_llm
+from briefly.index import store
+from briefly.llm.client import FakeLLM, LLMError
+from bot_helpers import (
+    AI,
+    NOW,
+    SCIENCE,
+    TOKEN,
+    StubBot,
+    make_context,
+    make_update,
+    patch_clusters,
+    seed_clusters,
+    seed_digest,
+)
+
+PARIS = ZoneInfo("Europe/Paris")
+REAL_SLEEP = asyncio.sleep
+CHAT = 42
+
+
+# --- fixtures -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Replace asyncio.sleep with a recorder that only yields to the loop."""
+    calls = []
+
+    async def fake_sleep(seconds, *args, **kwargs):
+        calls.append(seconds)
+        await REAL_SLEEP(0)
+
+    monkeypatch.setattr(app.asyncio, "sleep", fake_sleep)
+    return calls
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "bot.sqlite"
+    pipeline.init_database(path)
+    return path
+
+
+@pytest.fixture
+def seed_conn(db_path):
+    conn = db.connect(db_path)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture
+def state(db_path, sleeps):
+    s = BotState(
+        db_path=db_path,
+        topics=[AI, SCIENCE],
+        allowed_chat_ids=frozenset({CHAT}),
+        llm_factory=fake_digest_llm,
+        qdrant_factory=lambda: store.get_client(":memory:", any_thread=True),
+        clock=lambda: NOW,
+        tz=PARIS,
+    )
+    s.llm = fake_digest_llm()
+    return s
+
+
+@pytest.fixture
+def ai_clusters(seed_conn, monkeypatch):
+    """Two AI stories ready to be built; science has none."""
+    return seed_clusters(seed_conn, monkeypatch, n_stories=2)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def story_message_ids(bot, chat_id, db_path):
+    """Message ids sent to ``chat_id`` that are recorded as story messages."""
+    return [m for m in bot.message_ids(chat_id) if pipeline.lookup_story(db_path, chat_id, m) is not None]
+
+
+# --- addressed_command ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, username, expected",
+    [
+        ("/start", "ThisBot", "start"),
+        ("/start arg1 arg2", None, "start"),
+        ("/Start@ThisBot arg", "ThisBot", "start"),
+        ("/start@thisbot", "ThisBot", "start"),  # usernames are case-insensitive
+        ("/start@OtherBot", "ThisBot", None),
+        ("/start@ThisBot", None, None),  # unknown own username: mentions don't count
+        ("hello", "ThisBot", None),
+        ("", "ThisBot", None),
+        (None, "ThisBot", None),
+        ("/", "ThisBot", None),
+        ("/@ThisBot", "ThisBot", None),
+    ],
+)
+def test_addressed_command(text, username, expected):
+    assert app.addressed_command(text, username) == expected
+
+
+# --- access_gate --------------------------------------------------------------------------
+
+
+def test_access_gate_lets_allowed_chat_through(state):
+    bot = StubBot()
+
+    assert run(app.access_gate(make_update(bot, "/digest", chat_id=CHAT), make_context(bot, state))) is None
+    assert bot.sent == []
+
+
+def test_access_gate_stops_unknown_chat(state):
+    bot = StubBot()
+
+    with pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(make_update(bot, "/digest", chat_id=99), make_context(bot, state)))
+    assert bot.sent == []
+
+
+@pytest.mark.parametrize("text, username", [("/start", None), ("/start@ThisBot", "ThisBot")])
+def test_access_gate_private_start_from_unknown_chat_gets_chat_id(state, text, username):
+    bot = StubBot(username=username)
+
+    with pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(make_update(bot, text, chat_id=99), make_context(bot, state)))
+    assert bot.texts() == ["This is a private bot. Your chat id is 99."]
+    assert bot.sent[0][0] == 99
+
+
+@pytest.mark.parametrize(
+    "text, chat_type, username",
+    [
+        ("/start", "group", None),
+        ("/start", "supergroup", None),
+        ("/help", "private", None),
+        ("hello", "private", None),
+        ("/start@OtherBot", "private", "ThisBot"),
+    ],
+)
+def test_access_gate_unknown_chat_is_otherwise_silent(state, text, chat_type, username):
+    bot = StubBot(username=username)
+
+    with pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(make_update(bot, text, chat_id=-99, chat_type=chat_type), make_context(bot, state)))
+    assert bot.sent == []
+
+
+def test_access_gate_update_without_chat_or_user_is_stopped_silently(state):
+    bot = StubBot()
+
+    with pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(Update(update_id=5), make_context(bot, state)))
+    assert bot.sent == []
+
+
+def test_access_gate_non_update_object_is_stopped(state):
+    with pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(object(), make_context(StubBot(), state)))
+
+
+def test_access_gate_without_chat_checks_the_user_id(state):
+    """An inline query has a user but no chat: the user id is checked against the allowlist."""
+    data = {"update_id": 9, "inline_query": {"id": "q", "from": {"id": CHAT, "is_bot": False, "first_name": "A"},
+                                             "query": "x", "offset": ""}}
+    bot = StubBot()
+
+    assert run(app.access_gate(Update.de_json(data, bot), make_context(bot, state))) is None
+
+
+def test_access_gate_logs_rejected_chat(state, caplog):
+    bot = StubBot()
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"), pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(make_update(bot, "hi", chat_id=99), make_context(bot, state)))
+    assert "99" in caplog.text
+
+
+# --- /start, /help, /topics, /sources ----------------------------------------------------
+
+
+def test_help_command_lists_commands_and_topics(state):
+    bot = StubBot()
+
+    run(app.help_command(make_update(bot, "/help"), make_context(bot, state)))
+
+    (chat_id, text, kwargs), = bot.sent
+    assert chat_id == CHAT
+    assert kwargs["parse_mode"] == ParseMode.HTML
+    for command in ("/digest", "/topics", "/sources", "/help"):
+        assert command in text
+    assert "/digest &lt;topic&gt;: one topic (ai, science)" in text
+    assert config.DIGEST_SEND_TIME in text
+
+
+def test_topics_command_one_line_per_topic(state):
+    bot = StubBot()
+
+    run(app.topics_command(make_update(bot, "/topics"), make_context(bot, state)))
+
+    (_, text, kwargs), = bot.sent
+    assert text.split("\n") == [
+        "<b>AI &amp; Tech</b> (<code>ai</code>): 2 feeds",
+        "<b>Science</b> (<code>science</code>): 1 feeds",
+    ]
+    assert kwargs["parse_mode"] == ParseMode.HTML
+
+
+def test_sources_command_lists_feeds_per_topic(state):
+    bot = StubBot()
+
+    run(app.sources_command(make_update(bot, "/sources"), make_context(bot, state)))
+
+    (chat_id, text, kwargs), = bot.sent
+    assert chat_id == CHAT
+    assert text == "<b>AI &amp; Tech</b>\n• BBC\n• Verge\n\n<b>Science</b>\n• Nature"
+    assert kwargs["parse_mode"] == ParseMode.HTML
+    assert kwargs["link_preview_options"].is_disabled
+
+
+# --- /digest --------------------------------------------------------------------------------
+
+
+def test_digest_with_topic_sends_header_and_stories_and_records_them(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    texts = bot.texts(CHAT)
+    assert texts[0] == "Building today's AI & Tech digest…"
+    assert "Top 2 stories" in texts[1]
+    assert texts[2].startswith("<b>1. ") and texts[3].startswith("<b>2. ")
+    assert len(texts) == 4
+    assert story_message_ids(bot, CHAT, state.db_path) == bot.message_ids(CHAT)[2:]
+    assert state.llm.call_count == 1
+
+
+def test_digest_story_messages_map_to_their_stories(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    digest = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS)
+    ids = bot.message_ids(CHAT)[2:]
+    assert [pipeline.lookup_story(state.db_path, CHAT, m).story.id for m in ids] == [s.id for s in digest.stories]
+
+
+def test_digest_topic_argument_is_case_insensitive(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest AI"), make_context(bot, state, args=["AI"])))
+
+    assert "Top 2 stories" in bot.texts()[1]
+
+
+def test_digest_without_argument_sends_every_topic(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, state)))
+
+    texts = bot.texts(CHAT)
+    assert len(texts) == 6
+    assert texts[0] == "Building today's AI & Tech digest…"
+    assert texts[1].startswith("<b>AI &amp; Tech</b>") and "Top 2 stories" in texts[1]
+    assert texts[4] == "Building today's Science digest…"
+    assert texts[5].startswith("<b>Science</b>") and "No stories" in texts[5]
+    assert state.llm.call_count == 1  # science had no clusters: no call
+
+
+def test_digest_unknown_topic_lists_the_topics(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest sport"), make_context(bot, state, args=["sport"])))
+
+    assert bot.texts() == ["Unknown topic. Try one of: ai, science."]
+    assert state.llm.call_count == 0
+
+
+def test_digest_resend_reuses_built_digest(state, ai_clusters):
+    bot = StubBot()
+    for _ in range(2):
+        run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    texts = bot.texts(CHAT)
+    assert state.llm.call_count == 1
+    assert texts.count("Building today's AI & Tech digest…") == 1
+    assert texts[1:4] == texts[4:7]  # same header and stories again
+    assert len(story_message_ids(bot, CHAT, state.db_path)) == 4  # both sends recorded
+
+
+def test_digest_already_built_today_is_sent_without_llm(state, seed_conn):
+    seed_digest(seed_conn, stories=((("BBC", True),),))
+    state.llm = FakeLLM()
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    assert state.llm.call_count == 0
+    assert len(bot.texts()) == 2
+    assert bot.texts()[1].startswith("<b>1. Headline 1</b>")
+
+
+def test_digest_build_failure_apologizes(state, seed_conn, monkeypatch, caplog):
+    seed_clusters(seed_conn, monkeypatch)
+    state.llm = FakeLLM([LLMError("quota")])
+    bot = StubBot()
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"])))
+
+    assert bot.texts()[-1] == "Couldn't build the AI & Tech digest right now, try again later."
+    assert "digest could not be built" in caplog.text
+    assert "quota" not in bot.texts()[-1]
+
+
+def test_digest_waits_for_running_build_and_says_so(state, ai_clusters):
+    bot = StubBot()
+
+    async def scenario():
+        await state.digest_lock.acquire()
+        task = asyncio.create_task(
+            app.digest_command(make_update(bot, "/digest ai"), make_context(bot, state, args=["ai"]))
+        )
+        for _ in range(5):
+            await REAL_SLEEP(0)
+        busy = list(bot.texts())
+        state.digest_lock.release()
+        await task
+        return busy
+
+    busy = run(scenario())
+
+    assert busy == ["A digest is being built right now; yours follows when it's ready."]
+    assert any("Top 2 stories" in t for t in bot.texts())
+
+
+# --- text messages and unknown commands --------------------------------------------------
+
+
+def test_reply_to_story_message_gets_coming_soon(state, seed_conn):
+    seed_digest(seed_conn)
+    story_id = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories[0].id
+    pipeline.record_story_messages(state.db_path, [(CHAT, 77, story_id)], NOW)
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "why?", reply_to=77), make_context(bot, state)))
+
+    assert bot.texts() == [app.STORY_CHAT_SOON]
+
+
+def test_reply_to_other_message_gets_hint(state):
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "why?", reply_to=12), make_context(bot, state)))
+
+    assert bot.texts() == [app.TEXT_HINT]
+
+
+def test_reply_to_story_message_of_another_chat_gets_hint(state, seed_conn):
+    seed_digest(seed_conn)
+    story_id = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories[0].id
+    pipeline.record_story_messages(state.db_path, [(7, 77, story_id)], NOW)
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "why?", reply_to=77), make_context(bot, state)))
+
+    assert bot.texts() == [app.TEXT_HINT]
+
+
+def test_plain_text_gets_hint(state):
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "hello"), make_context(bot, state)))
+
+    assert bot.texts() == [app.TEXT_HINT]
+
+
+@pytest.mark.parametrize("text, username", [("/x@OtherBot", "ThisBot"), ("/x@OtherBot", None), ("/x@ThisBot", None)])
+def test_unknown_command_for_another_bot_is_ignored(state, text, username):
+    bot = StubBot(username=username)
+
+    run(app.unknown_command(make_update(bot, text), make_context(bot, state)))
+
+    assert bot.sent == []
+
+
+@pytest.mark.parametrize("text, username", [("/x", None), ("/x@ThisBot", "ThisBot")])
+def test_unknown_command_for_this_bot_gets_answer(state, text, username):
+    bot = StubBot(username=username)
+
+    run(app.unknown_command(make_update(bot, text), make_context(bot, state)))
+
+    assert bot.texts() == ["Unknown command. /help lists what I can do."]
+
+
+# --- sending: send_html, send_digest_messages, deliver_topic ----------------------------
+
+
+class FlakyBot(StubBot):
+    """Raises ``errors[i]`` on the i-th send_message call (None = succeed)."""
+
+    def __init__(self, errors):
+        super().__init__()
+        self.errors = list(errors)
+        self.attempts = 0
+
+    async def send_message(self, chat_id=None, text=None, **kwargs):
+        error = self.errors[self.attempts] if self.attempts < len(self.errors) else None
+        self.attempts += 1
+        if error is not None:
+            raise error
+        return await super().send_message(chat_id, text, **kwargs)
+
+
+def test_send_html_uses_html_without_previews(sleeps):
+    bot = StubBot()
+
+    sent = run(app.send_html(bot, CHAT, "<b>hi</b>"))
+
+    assert [m.message_id for m in sent] == bot.message_ids(CHAT)
+    _, text, kwargs = bot.sent[0]
+    assert text == "<b>hi</b>"
+    assert kwargs["parse_mode"] == ParseMode.HTML
+    assert kwargs["link_preview_options"].is_disabled
+
+
+def test_send_html_splits_long_text_with_pauses(sleeps):
+    bot = StubBot()
+    text = "\n\n".join("word " * 500 for _ in range(4))  # ~10k chars
+
+    sent = run(app.send_html(bot, CHAT, text))
+
+    assert len(sent) == len(bot.sent) >= 3
+    assert all(len(t) <= config.TELEGRAM_MAX_MESSAGE_CHARS for t in bot.texts())
+    assert sleeps == [config.TELEGRAM_SEND_INTERVAL_SECONDS] * (len(sent) - 1)
+
+
+RETRY_AFTER_DEPRECATION = "ignore:.*retry_after.*:DeprecationWarning"  # PTB 22 warns on the int form
+
+
+@pytest.mark.filterwarnings(RETRY_AFTER_DEPRECATION)
+@pytest.mark.parametrize("retry_after", [3, timedelta(seconds=3)])
+def test_send_html_retry_after_waits_and_retries_once(sleeps, retry_after):
+    bot = FlakyBot([RetryAfter(retry_after)])
+
+    sent = run(app.send_html(bot, CHAT, "hello"))
+
+    assert len(sent) == 1
+    assert bot.attempts == 2
+    assert sleeps == [3.0]
+
+
+@pytest.mark.filterwarnings(RETRY_AFTER_DEPRECATION)
+def test_send_html_second_retry_after_propagates(sleeps):
+    bot = FlakyBot([RetryAfter(1), RetryAfter(1)])
+
+    with pytest.raises(RetryAfter):
+        run(app.send_html(bot, CHAT, "hello"))
+    assert bot.attempts == 2
+
+
+def test_send_digest_messages_pauses_between_messages(state, sleeps):
+    bot = StubBot()
+    messages = [OutgoingMessage("header"), OutgoingMessage("one"), OutgoingMessage("two")]
+
+    count = run(app.send_digest_messages(bot, state, CHAT, messages))
+
+    assert count == 3
+    assert sleeps == [config.TELEGRAM_SEND_INTERVAL_SECONDS] * 2
+
+
+def test_send_digest_messages_records_delivered_stories_even_if_a_later_one_fails(state, seed_conn, sleeps):
+    seed_digest(seed_conn, stories=((("BBC", True),), (("Verge", True),)))
+    s1, s2 = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories
+    bot = FlakyBot([None, None, TelegramError("blocked")])
+    messages = [OutgoingMessage("header"), OutgoingMessage("one", s1.id), OutgoingMessage("two", s2.id)]
+
+    with pytest.raises(TelegramError):
+        run(app.send_digest_messages(bot, state, CHAT, messages))
+
+    first_story_message = bot.message_ids(CHAT)[1]
+    assert pipeline.lookup_story(state.db_path, CHAT, first_story_message).story.id == s1.id
+
+
+@pytest.mark.parametrize("error", [TelegramError("Forbidden: bot was blocked"), RuntimeError("db is locked")])
+def test_deliver_topic_continues_when_one_chat_fails(state, ai_clusters, caplog, error):
+    bot = StubBot(fail_for={1: error})
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        ok = run(app.deliver_topic(bot, state, AI, [1, 2, 3]))
+
+    assert ok is True
+    assert bot.texts(1) == []
+    for chat in (2, 3):
+        assert len(bot.texts(chat)) == 3  # header + 2 stories
+        assert len(story_message_ids(bot, chat, state.db_path)) == 2
+    assert "chat 1 failed" in caplog.text
+
+
+def test_deliver_topic_without_notify_chat_sends_no_building_note(state, ai_clusters):
+    bot = StubBot()
+
+    run(app.deliver_topic(bot, state, AI, [CHAT]))
+
+    assert not any(t.startswith("Building") for t in bot.texts())
+
+
+def test_deliver_topic_build_failure_returns_false_and_sends_nothing(state, seed_conn, monkeypatch):
+    seed_clusters(seed_conn, monkeypatch)
+    state.llm = FakeLLM([LLMError("down")])
+    bot = StubBot()
+
+    assert run(app.deliver_topic(bot, state, AI, [1, 2])) is False
+    assert bot.sent == []
+
+
+# --- jobs ------------------------------------------------------------------------------
+
+
+def test_ingest_job_runs_pipeline_and_logs_report(state, monkeypatch, caplog):
+    calls = []
+
+    def fake_ingest(db_path, qdrant, topics):
+        calls.append((db_path, qdrant, topics))
+        return pipeline.IngestReport(new=3, duplicate=1, no_text=0, indexed=3)
+
+    monkeypatch.setattr(app.pipeline, "ingest_and_index", fake_ingest)
+    state.qdrant = "QDRANT"
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(app.ingest_job(make_context(StubBot(), state)))
+
+    assert calls == [(state.db_path, "QDRANT", state.topics)]
+    assert "3 new articles" in caplog.text
+    assert not state.ingest_lock.locked()
+
+
+def test_ingest_job_skips_when_previous_run_still_going(state, monkeypatch, caplog):
+    calls = []
+    monkeypatch.setattr(app.pipeline, "ingest_and_index", lambda *a: calls.append(a))
+
+    async def scenario():
+        async with state.ingest_lock:
+            await app.ingest_job(make_context(StubBot(), state))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        run(scenario())
+
+    assert calls == []
+    assert "skipped" in caplog.text
+
+
+def test_ingest_job_overlapping_runs_only_one_executes(state, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_ingest(*args):
+        calls.append(args)
+        started.set()
+        release.wait(timeout=5)
+        return pipeline.IngestReport(0, 0, 0, 0)
+
+    monkeypatch.setattr(app.pipeline, "ingest_and_index", slow_ingest)
+    context = make_context(StubBot(), state)
+
+    async def scenario():
+        first = asyncio.create_task(app.ingest_job(context))
+        await asyncio.to_thread(started.wait, 5)
+        await app.ingest_job(context)  # returns at once: skipped
+        release.set()
+        await first
+
+    run(scenario())
+
+    assert len(calls) == 1
+
+
+def test_ingest_job_failure_is_logged_not_raised(state, monkeypatch, caplog):
+    def boom(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(app.pipeline, "ingest_and_index", boom)
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.ingest_job(make_context(StubBot(), state)))
+
+    assert "ingest job failed" in caplog.text
+    assert not state.ingest_lock.locked()
+
+
+def test_digest_job_sends_every_topic_to_every_allowed_chat(state, ai_clusters):
+    state.allowed_chat_ids = frozenset({1, 2})
+    bot = StubBot()
+
+    run(app.digest_job(make_context(bot, state)))
+
+    for chat in (1, 2):
+        texts = bot.texts(chat)
+        assert len(texts) == 4  # AI header + 2 stories, then the empty science header
+        assert texts[0].startswith("<b>AI &amp; Tech</b>")
+        assert texts[3].startswith("<b>Science</b>") and "No stories" in texts[3]
+        assert len(story_message_ids(bot, chat, state.db_path)) == 2
+    assert not any(t.startswith("Building") for t in bot.texts())
+    assert state.llm.call_count == 1
+
+
+def test_digest_job_without_allowed_chats_sends_nothing(state, ai_clusters):
+    state.allowed_chat_ids = frozenset()
+    bot = StubBot()
+
+    run(app.digest_job(make_context(bot, state)))
+
+    assert bot.sent == []
+    assert state.llm.call_count == 0
+
+
+def test_digest_job_one_failing_topic_does_not_stop_the_next(state, seed_conn, monkeypatch):
+    patch_clusters(monkeypatch, {})  # nothing to build anywhere
+
+    def failing_find(db_path, topic, now, tz):
+        if topic == "ai":
+            raise RuntimeError("db error")
+        return None
+
+    monkeypatch.setattr(app.pipeline, "find_today_digest", failing_find)
+    bot = StubBot()
+
+    run(app.digest_job(make_context(bot, state)))
+
+    assert len(bot.texts(CHAT)) == 1
+    assert bot.texts(CHAT)[0].startswith("<b>Science</b>")
+
+
+# --- on_error ------------------------------------------------------------------------------
+
+
+def test_on_error_replies_generically_and_logs(state, caplog):
+    bot = StubBot()
+    update = make_update(bot, "/digest")
+    context = make_context(bot, state, error=ValueError("internal detail /secret/path"))
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.on_error(update, context))
+
+    assert bot.texts() == [app.GENERIC_ERROR]
+    record = next(r for r in caplog.records if r.levelno == logging.ERROR)
+    assert record.exc_info[0] is ValueError
+    assert f"chat {CHAT}" in record.getMessage()
+
+
+def test_on_error_from_job_only_logs(state, caplog):
+    bot = StubBot()
+    context = make_context(bot, state, error=RuntimeError("x"), job=SimpleNamespace(name="ingest"))
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.on_error(None, context))
+
+    assert bot.sent == []
+    assert "job ingest" in caplog.text
+
+
+def test_on_error_reply_failure_is_swallowed(state, caplog):
+    bot = StubBot(fail_for={CHAT: TelegramError("blocked")})
+    context = make_context(bot, state, error=ValueError("x"))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        run(app.on_error(make_update(bot, "hi"), context))
+
+    assert "could not send the error reply" in caplog.text
+
+
+# --- post_init / post_shutdown --------------------------------------------------------------
+
+
+class ClientSpy:
+    """Wraps a real in-memory Qdrant client and records ``close``."""
+
+    def __init__(self):
+        self.real = store.get_client(":memory:", any_thread=True)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        self.real.close()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def lifecycle_app(state, bot):
+    return SimpleNamespace(bot_data={STATE_KEY: state}, bot=bot)
+
+
+def test_post_init_opens_resources_and_sets_menu(state, tmp_path):
+    spy = ClientSpy()
+    state.db_path = tmp_path / "fresh" / "bot.sqlite"
+    state.qdrant_factory = lambda: spy
+    state.llm, state.llm_factory = None, lambda: FakeLLM(model="from-factory")
+    bot = StubBot()
+
+    try:
+        run(app.post_init(lifecycle_app(state, bot)))
+
+        assert state.db_path.exists()
+        assert state.qdrant_client is spy
+        assert isinstance(state.qdrant, LockedQdrant)
+        assert spy.real.collection_exists(config.COLLECTION)  # ensure_collection ran
+        assert state.llm.model == "from-factory"
+        assert [c.command for c in bot.commands] == ["digest", "topics", "sources", "help"]
+    finally:
+        spy.real.close()
+
+
+def test_post_init_survives_set_my_commands_failure(state, caplog):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    bot = StubBot(set_commands_error=TelegramError("timed out"))
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+            run(app.post_init(lifecycle_app(state, bot)))
+        assert state.qdrant is not None
+        assert "command menu" in caplog.text
+    finally:
+        spy.real.close()
+
+
+def test_post_shutdown_closes_client_through_the_lock(state):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    bot = StubBot()
+    application = lifecycle_app(state, bot)
+    run(app.post_init(application))
+
+    run(app.post_shutdown(application))
+
+    assert spy.closed
+    assert state.qdrant is None and state.qdrant_client is None
+
+
+def test_post_shutdown_without_client_is_a_no_op(state):
+    run(app.post_shutdown(lifecycle_app(state, StubBot())))
+
+    assert state.qdrant is None
+
+
+# --- build_application / schedule_jobs ---------------------------------------------------------
+
+
+def never_called():
+    raise AssertionError("factories must not run at build time")
+
+
+def build(db_path, **kwargs):
+    return app.build_application(
+        TOKEN, allowed_chat_ids=[1, 2], db_path=db_path, topics=[AI, SCIENCE],
+        llm_factory=never_called, qdrant_factory=never_called, **kwargs,
+    )
+
+
+def test_build_application_opens_nothing(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+
+    state = application.bot_data[STATE_KEY]
+    assert state.allowed_chat_ids == frozenset({1, 2})
+    assert state.qdrant is None and state.llm is None
+    assert not (tmp_path / "x.sqlite").exists()
+
+
+def test_build_application_gate_runs_first_and_blocks(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+
+    (gate,) = application.handlers[-1]
+    assert isinstance(gate, TypeHandler)
+    assert gate.callback is app.access_gate
+    assert gate.block  # PTB's default (a truthy DEFAULT_TRUE sentinel)
+    assert min(application.handlers) == -1
+
+
+def test_build_application_digest_handler_is_non_blocking(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+
+    handlers = {cmd: h for h in application.handlers[0] if isinstance(h, CommandHandler) for cmd in h.commands}
+    assert handlers["digest"].block is False
+    assert handlers["help"].block
+    assert handlers["start"].callback is app.help_command
+
+
+def test_build_application_unknown_command_handler_comes_last(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+
+    last = application.handlers[0][-1]
+    assert isinstance(last, MessageHandler)
+    assert last.callback is app.unknown_command
+
+
+def test_build_application_registers_error_handler(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+
+    assert app.on_error in application.error_handlers
+
+
+def test_build_application_without_jobs_schedules_nothing(tmp_path):
+    assert build(tmp_path / "x.sqlite", with_jobs=False).job_queue.jobs() == ()
+
+
+def test_build_application_with_jobs_schedules_ingest_and_digest(tmp_path):
+    application = build(tmp_path / "x.sqlite")
+
+    assert {job.name for job in application.job_queue.jobs()} == {"ingest", "daily-digest"}
+
+
+def test_parse_send_time_is_aware_in_the_timezone():
+    assert app.parse_send_time("08:05", PARIS) == time(8, 5, tzinfo=PARIS)
+
+
+# --- RedactingFormatter ---------------------------------------------------------------------
+
+
+def format_record(formatter, message, exc_info=None):
+    record = logging.LogRecord("x", logging.ERROR, __file__, 1, message, None, exc_info)
+    return formatter.format(record)
+
+
+def test_redacting_formatter_masks_token():
+    formatter = app.RedactingFormatter("%(message)s", TOKEN)
+
+    text = format_record(formatter, f"GET https://api.telegram.org/bot{TOKEN}/getMe failed")
+
+    assert TOKEN not in text
+    assert "bot<TOKEN>/getMe" in text
+
+
+def test_redacting_formatter_masks_url_encoded_token():
+    encoded = TOKEN.replace(":", "%3A")
+    formatter = app.RedactingFormatter("%(message)s", TOKEN)
+
+    text = format_record(formatter, f"url=https://x.example/?t={encoded}")
+
+    assert encoded not in text
+    assert "<TOKEN>" in text
+
+
+def test_redacting_formatter_masks_token_in_traceback():
+    formatter = app.RedactingFormatter("%(message)s", TOKEN)
+    try:
+        raise RuntimeError(f"bad token {TOKEN}")
+    except RuntimeError:
+        import sys
+
+        text = format_record(formatter, "failed", sys.exc_info())
+
+    assert "RuntimeError" in text
+    assert TOKEN not in text
+
+
+def test_redacting_formatter_without_secret_leaves_text_alone():
+    formatter = app.RedactingFormatter("%(message)s", None)
+
+    assert format_record(formatter, "plain 123:abc") == "plain 123:abc"
