@@ -665,13 +665,17 @@ def schedule_jobs(application: Application, state: BotState) -> None:
 
 
 def chat_gemini_client() -> GeminiClient:
-    """The chat's Gemini client: one retry per model, short timeouts (``CHAT_LLM_*``).
+    """The chat's Gemini client: Flash-Lite models, one retry per model, short timeouts (``CHAT_*``).
 
-    Separate from the digest client because the trade-off differs: a digest
-    can take minutes, a user waiting for an answer can't, so the chat moves
-    to the next model sooner and gives up within about a minute.
+    Separate from the digest client because the trade-offs differ: a digest
+    makes ~3 calls a day and can take minutes, so it uses Flash; chat calls
+    are many and a user is waiting, so the chat uses Flash-Lite's larger
+    free-tier quota (``CHAT_GEMINI_MODEL``), moves to the next model sooner
+    and gives up within about a minute.
     """
     return GeminiClient(
+        model=config.CHAT_GEMINI_MODEL,
+        fallbacks=config.CHAT_GEMINI_FALLBACK_MODELS,
         max_retries=config.CHAT_LLM_MAX_RETRIES,
         timeout_seconds=config.CHAT_LLM_TIMEOUT_SECONDS,
         max_total_seconds=config.CHAT_LLM_MAX_TOTAL_SECONDS,

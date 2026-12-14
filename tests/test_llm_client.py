@@ -966,7 +966,7 @@ def test_chat_gemini_client_uses_chat_settings(monkeypatch):
     assert client.max_retries == config.CHAT_LLM_MAX_RETRIES == 1
     assert client.max_total_seconds == config.CHAT_LLM_MAX_TOTAL_SECONDS == 60
     assert created["http_options"].timeout == config.CHAT_LLM_TIMEOUT_SECONDS * 1000 == 20_000
-    assert client.models == (config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS)
+    assert client.models == (config.CHAT_GEMINI_MODEL, *config.CHAT_GEMINI_FALLBACK_MODELS)
 
 
 def test_chat_settings_give_up_sooner_than_the_digest_client():

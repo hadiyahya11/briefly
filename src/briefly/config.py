@@ -113,6 +113,15 @@ CHAT_BACKGROUND_MIN_SIMILARITY = 0.70
 # sooner than the digest (one retry per model, a short request timeout, and a
 # total budget; the deadline is only checked between requests, so the request
 # timeout bounds the overshoot).
+# Per-job models (M5): the free tier's daily quota is per model, and on
+# 2026-12-14 gemini-3.5-flash stopped answering (429) after about 20 requests
+# that day, while Flash-Lite has a much larger daily quota (a third-party
+# figure says ~500 RPD; check AI Studio for this key's real limits). The
+# digest makes ~3 calls a day and benefits from Flash's better summaries, so
+# it keeps GEMINI_MODEL; chat makes many small calls, so it runs on Flash-Lite
+# and only falls back to Flash last. All three were listed for this key.
+CHAT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+CHAT_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash")
 CHAT_LLM_MAX_RETRIES = 1
 CHAT_LLM_TIMEOUT_SECONDS = 20  # leaves room in the 60 s budget for a fallback if the primary hangs
 CHAT_LLM_MAX_TOTAL_SECONDS = 60
