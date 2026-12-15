@@ -48,17 +48,24 @@ blocking would freeze the bot (no replies while an ingest runs), so:
   answers, one Gemini call each) is non-blocking for the same reason. The
   access gate (group -1) stays blocking: it must finish before any other
   handler sees the update.
-* **Chat guards.** Per chat: a cooldown (``CHAT_COOLDOWN_SECONDS``, for the
-  free-tier Gemini quota) and an ``asyncio.Lock``, so a question sent while
-  the previous answer is being written waits for it (and then sees it in
-  the history) instead of running in parallel.
+* **Chat queue.** Per chat, an ``asyncio.Lock``: a question sent while the
+  previous answer is being written waits for it (and then sees it in the
+  history) instead of running in parallel or being refused. Questions are
+  answered in arrival order (``asyncio.Lock`` is FIFO), each as a reply to
+  its own message, and "typing…" shows while they wait. Only a flood is
+  refused: beyond ``CHAT_MAX_QUEUED_PER_CHAT`` waiting questions (free-tier
+  Gemini quota). A plain follow-up (no Reply) that arrives while the queue
+  is busy picks its story only once its turn comes, so it continues the
+  story being answered ahead of it. At shutdown, PTB's ``Application.stop()``
+  waits for pending non-blocking handlers, so a full queue is answered
+  before the process exits: a process manager's stop timeout (M6 deploy)
+  should allow for a few answers (~1 min each at worst).
 * **Flood protection.** Messages of a burst (a digest is ~18) are spaced by
   ``TELEGRAM_SEND_INTERVAL_SECONDS``, and a ``RetryAfter`` is waited out once.
 """
 import asyncio
 import html
 import logging
-import math
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -104,6 +111,7 @@ NOT_A_STORY = (
 EMPTY_QUESTION = "Reply to the story with a question about it."
 QUESTION_TOO_LONG = f"That's a long one: please keep questions under {config.CHAT_MAX_QUESTION_CHARS} characters."
 CHAT_UNAVAILABLE = "I couldn't answer right now, try again in a minute."
+QUEUE_FULL = "I'm still working on your earlier questions; send this one again once they're answered."
 TYPING_REFRESH_SECONDS = 4.5  # Telegram shows "typing…" for about 5 s per chat action
 
 
@@ -137,10 +145,11 @@ class BotState:
     chat_llm: LLMClient | None = None  # chat answers: a user is waiting, gives up fast
     web_search: WebSearch | None = None  # chat's web search, None = disabled
     web_cap: DailyCap = field(default_factory=DailyCap)
-    # chat guards, per chat id: when the last question was accepted, and a lock
-    # so one chat's questions are answered one at a time
-    last_question_at: dict[int, datetime] = field(default_factory=dict)
+    # chat queue, per chat id: a lock so one chat's questions are answered one
+    # at a time, and how many questions are waiting for it (not counting the
+    # one being answered)
     chat_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
+    chat_waiting: dict[int, int] = field(default_factory=dict)
 
     def topic(self, key: str) -> Topic | None:
         return next((t for t in self.topics if t.key == key.lower()), None)
@@ -410,7 +419,7 @@ def log_text_path(chat_id: int, path: str, story_id: int | None = None) -> None:
     """One INFO line per incoming text message: which path it took (never its content).
 
     Paths: answered / follow-up (a question goes to the LLM), hint,
-    not-a-story, empty, too-long, cooldown. Enough to diagnose "the bot
+    not-a-story, empty, too-long, queue-full. Enough to diagnose "the bot
     didn't answer" from the logs without logging what users write.
     """
     if story_id is None:
@@ -427,18 +436,30 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
       if that was within ``CHAT_FOLLOWUP_WINDOW_MINUTES``: users often type a
       follow-up without using Telegram's Reply.
     * Anything else gets a hint explaining how to reply to a story.
+
+    A plain message is resolved at arrival only when the chat's queue is
+    idle. Otherwise an answer is in flight and its exchange isn't recorded
+    yet: resolving now would pick an older story (or none, giving a hint for
+    an obvious follow-up), so the lookup is deferred until the question's
+    turn in the queue (``resolve``).
     """
     state = _state(context)
     message = update.effective_message
     chat_id = message.chat_id
     replied = message.reply_to_message
     if replied is None:
-        sent = await asyncio.to_thread(pipeline.lookup_followup_story, state.db_path, chat_id, state.clock())
-        if sent is None:
-            log_text_path(chat_id, "hint")
-            await message.reply_text(TEXT_HINT)
+        def resolve() -> db.SentStory | None:
+            return pipeline.lookup_followup_story(state.db_path, chat_id, state.clock())
+
+        if not _queue_busy(state, chat_id):
+            sent = await asyncio.to_thread(resolve)
+            if sent is None:
+                log_text_path(chat_id, "hint")
+                await message.reply_text(TEXT_HINT)
+                return
+            await answer_reply(update, context, sent, path="follow-up")
             return
-        await answer_reply(update, context, sent, path="follow-up")
+        await answer_reply(update, context, None, path="follow-up", resolve=resolve)
         return
     sent = await asyncio.to_thread(pipeline.lookup_story, state.db_path, chat_id, replied.message_id)
     if sent is None:
@@ -446,14 +467,6 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text(NOT_A_STORY)
         return
     await answer_reply(update, context, sent)
-
-
-def cooldown_left(state: BotState, chat_id: int, now: datetime) -> float:
-    """Seconds this chat still has to wait before its next question (0 if it may ask now)."""
-    last = state.last_question_at.get(chat_id)
-    if last is None:
-        return 0.0
-    return max(0.0, config.CHAT_COOLDOWN_SECONDS - (now - last).total_seconds())
 
 
 async def keep_typing(bot, chat_id: int) -> None:
@@ -472,66 +485,133 @@ async def keep_typing(bot, chat_id: int) -> None:
         logger.debug("chat %s: typing action failed", chat_id, exc_info=True)
 
 
+def _queue_busy(state: BotState, chat_id: int) -> bool:
+    """True if a question of ``chat_id`` is being answered or waiting (a new one would queue)."""
+    lock = state.chat_locks.get(chat_id)
+    return state.chat_waiting.get(chat_id, 0) > 0 or (lock is not None and lock.locked())
+
+
 async def answer_reply(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, sent: db.SentStory, *, path: str = "answered"
+    update: Update, context: ContextTypes.DEFAULT_TYPE, sent: db.SentStory | None, *,
+    path: str = "answered", resolve: Callable[[], db.SentStory | None] | None = None,
 ) -> None:
     """Answer a question about the story ``sent`` and record the exchange.
 
-    Guards first (empty/too long, per-chat cooldown), then the per-chat lock,
-    so questions of one chat are answered in order and each sees the previous
-    answer in its history. The RAG work (SQLite, Qdrant, Gemini) runs in a
-    thread; the turns are saved only once the answer was sent.
+    ``sent`` may be None if ``resolve`` is given: a blocking lookup (run in a
+    thread) that finds the story once the question's turn comes, for plain
+    follow-ups that arrived while the queue was busy (see ``text_message``);
+    None there means a hint instead of an answer.
+
+    Guards first (empty, too long, queue full), then the per-chat queue: the
+    question waits for the chat's lock, so questions of one chat are answered
+    in arrival order and each sees the previous answer in its history (the
+    exchange is recorded before the lock is released). "typing…" starts
+    before the wait, so a queued question doesn't look ignored. The RAG work
+    (SQLite, Qdrant, Gemini) runs in a thread; the turns are saved only once
+    the answer was sent.
+
+    Questions are never refused for coming too fast (having to resend a
+    question is worse than waiting for it); only more than
+    ``CHAT_MAX_QUEUED_PER_CHAT`` waiting ones are, to protect the free-tier
+    quota from a flood.
     """
     state = _state(context)
     message = update.effective_message
     chat_id = message.chat_id
+    if sent is None and resolve is None:
+        raise ValueError("answer_reply needs a story or a resolver")
+    story_id = sent.story.id if sent is not None else None  # None: resolved later
     question = (message.text or "").strip()
     if not question:
-        log_text_path(chat_id, "empty", sent.story.id)
+        log_text_path(chat_id, "empty", story_id)
         await message.reply_text(EMPTY_QUESTION)
         return
     if len(question) > config.CHAT_MAX_QUESTION_CHARS:
-        log_text_path(chat_id, "too-long", sent.story.id)
+        log_text_path(chat_id, "too-long", story_id)
         await message.reply_text(QUESTION_TOO_LONG)
         return
-    asked_at = state.clock()
-    wait = cooldown_left(state, chat_id, asked_at)
-    if wait > 0:
-        log_text_path(chat_id, "cooldown", sent.story.id)
-        await message.reply_text(
-            f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in {math.ceil(wait)} s."
-        )
-        return
-    state.last_question_at[chat_id] = asked_at
 
     lock = state.chat_locks.setdefault(chat_id, asyncio.Lock())
-    async with lock:
-        log_text_path(chat_id, path, sent.story.id)
-        typing = asyncio.create_task(keep_typing(context.bot, chat_id))
-        try:
-            reply = await asyncio.to_thread(
-                pipeline.answer_story_question,
-                state.db_path, state.qdrant, state.chat_llm or state.llm, sent, question, asked_at,
-                web_search=state.web_search, web_cap=state.web_cap,
-            )
-        except LLMError as exc:
-            logger.error("chat %s: story %s: answer failed: %s", chat_id, sent.story.id, exc)
-            await message.reply_text(CHAT_UNAVAILABLE)
-            return
-        finally:
-            typing.cancel()
+    waiting = state.chat_waiting.get(chat_id, 0)
+    # ``locked()`` alone isn't enough: right after a release the lock reads as
+    # free while the woken waiter hasn't run yet (it still counts in ``waiting``)
+    if waiting >= config.CHAT_MAX_QUEUED_PER_CHAT:
+        log_text_path(chat_id, "queue-full", story_id)
+        # quoted, so the user sees which question to send again
+        await message.reply_text(QUEUE_FULL, do_quote=True)
+        return
+    ahead = waiting + (1 if lock.locked() else 0)
+    asked_at = state.clock()
 
-        text = format_chat_answer(
-            reply.answer, reply.cited_articles, source=reply.source,
-            needs_web_search=reply.web_search_unavailable, web_results=reply.web_results_used,
-            web_found_nothing=reply.web_search_found_nothing,
-        )
-        delivered: list = []  # filled part by part, so a failure after part 1 still records part 1
+    typing = asyncio.create_task(keep_typing(context.bot, chat_id))
+    try:
+        if ahead:
+            target = f"story {story_id}" if story_id is not None else "story resolved when its turn comes"
+            logger.info("chat %s: text -> queued (%s, %d ahead)", chat_id, target, ahead)
+        state.chat_waiting[chat_id] = waiting + 1
         try:
-            await send_html(context.bot, chat_id, text, reply_to=message.message_id, sent=delivered)
+            await lock.acquire()
+        finally:  # also on cancellation (shutdown) while waiting
+            _leave_queue(state, chat_id)
+        try:
+            if sent is None:
+                sent = await asyncio.to_thread(resolve)
+                if sent is None:  # no recent story after all (e.g. the answer ahead failed)
+                    log_text_path(chat_id, "hint")
+                    await message.reply_text(TEXT_HINT)
+                    return
+            await _answer_locked(state, context.bot, message, sent, question, asked_at, path, typing)
         finally:
-            if delivered:
-                await record_exchange(state, sent, question, message.message_id, reply.answer, delivered, asked_at)
+            lock.release()
+    finally:
+        typing.cancel()
+
+
+def _leave_queue(state: BotState, chat_id: int) -> None:
+    """One question fewer waiting in ``chat_id``'s queue (the entry is dropped at zero)."""
+    left = state.chat_waiting.get(chat_id, 0) - 1
+    if left > 0:
+        state.chat_waiting[chat_id] = left
+    else:
+        state.chat_waiting.pop(chat_id, None)
+
+
+async def _answer_locked(
+    state: BotState, bot, message, sent: db.SentStory, question: str, asked_at: datetime,
+    path: str, typing: asyncio.Task,
+) -> None:
+    """The answer itself, called with the chat's lock held: RAG call, send, record.
+
+    ``typing`` is cancelled as soon as the answer is ready (the caller cancels
+    it again on every other path; cancelling twice is harmless).
+    """
+    chat_id = message.chat_id
+    log_text_path(chat_id, path, sent.story.id)
+    try:
+        reply = await asyncio.to_thread(
+            pipeline.answer_story_question,
+            state.db_path, state.qdrant, state.chat_llm or state.llm, sent, question, asked_at,
+            web_search=state.web_search, web_cap=state.web_cap,
+        )
+    except LLMError as exc:
+        logger.error("chat %s: story %s: answer failed: %s", chat_id, sent.story.id, exc)
+        # quoted: with several questions queued, the user sees which one failed
+        await message.reply_text(CHAT_UNAVAILABLE, do_quote=True)
+        return
+    finally:
+        typing.cancel()
+
+    text = format_chat_answer(
+        reply.answer, reply.cited_articles, source=reply.source,
+        needs_web_search=reply.web_search_unavailable, web_results=reply.web_results_used,
+        web_found_nothing=reply.web_search_found_nothing,
+    )
+    delivered: list = []  # filled part by part, so a failure after part 1 still records part 1
+    try:
+        await send_html(bot, chat_id, text, reply_to=message.message_id, sent=delivered)
+    finally:
+        if delivered:
+            await record_exchange(state, sent, question, message.message_id, reply.answer, delivered, asked_at)
 
 
 async def record_exchange(

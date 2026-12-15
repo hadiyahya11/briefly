@@ -1028,13 +1028,12 @@ def test_chat_typing_failure_does_not_break_the_answer(state, seed_conn, no_sear
     assert bot.texts() == [labelled("Still here.")]
 
 
-def test_chat_follow_up_reply_to_the_answer_uses_the_history(state, seed_conn, no_search, clock):
+def test_chat_follow_up_reply_to_the_answer_uses_the_history(state, seed_conn, no_search):
     story_id = map_story(state, seed_conn)
     state.chat_llm = FakeLLM([chat_reply("NASA built it."), chat_reply("It cost $10bn.")])
     bot = StubBot()
     ask(bot, state, "Who built it?", update_id=1)
     answer_id = bot.message_ids(CHAT)[0]
-    clock.advance(config.CHAT_COOLDOWN_SECONDS)
 
     ask(bot, state, "And the cost?", reply_to=answer_id, update_id=2)
 
@@ -1046,7 +1045,7 @@ def test_chat_follow_up_reply_to_the_answer_uses_the_history(state, seed_conn, n
 
 
 @pytest.mark.parametrize("text", ["   ", "\n\t"])
-def test_chat_empty_question_is_refused_without_llm_or_cooldown(state, seed_conn, no_search, text):
+def test_chat_empty_question_is_refused_without_llm(state, seed_conn, no_search, text):
     map_story(state, seed_conn)
     state.chat_llm = FakeLLM()
     bot = StubBot()
@@ -1055,7 +1054,6 @@ def test_chat_empty_question_is_refused_without_llm_or_cooldown(state, seed_conn
 
     assert bot.texts() == [app.EMPTY_QUESTION]
     assert state.chat_llm.call_count == 0
-    assert CHAT not in state.last_question_at
 
 
 def test_chat_too_long_question_is_refused(state, seed_conn, no_search):
@@ -1068,7 +1066,6 @@ def test_chat_too_long_question_is_refused(state, seed_conn, no_search):
     assert bot.texts() == [app.QUESTION_TOO_LONG]
     assert str(config.CHAT_MAX_QUESTION_CHARS) in app.QUESTION_TOO_LONG
     assert state.chat_llm.call_count == 0
-    assert CHAT not in state.last_question_at
 
 
 def test_chat_question_at_the_length_limit_is_answered(state, seed_conn, no_search):
@@ -1081,34 +1078,7 @@ def test_chat_question_at_the_length_limit_is_answered(state, seed_conn, no_sear
     assert state.chat_llm.call_count == 1
 
 
-def test_chat_second_question_within_cooldown_is_refused(state, seed_conn, no_search, clock):
-    map_story(state, seed_conn)
-    state.chat_llm = FakeLLM([chat_reply("First.")])
-    bot = StubBot()
-    ask(bot, state, update_id=1)
-    clock.advance(3.5)
-
-    ask(bot, state, update_id=2)
-
-    assert bot.texts() == [labelled("First."), f"Easy, one question every {config.CHAT_COOLDOWN_SECONDS} s. Try again in 7 s."]
-    assert state.chat_llm.call_count == 1
-
-
-def test_chat_refused_question_does_not_restart_the_cooldown(state, seed_conn, no_search, clock):
-    map_story(state, seed_conn)
-    state.chat_llm = FakeLLM([chat_reply("First."), chat_reply("Third.")])
-    bot = StubBot()
-    ask(bot, state, update_id=1)
-    clock.advance(config.CHAT_COOLDOWN_SECONDS - 1)
-    ask(bot, state, update_id=2)  # refused
-    clock.advance(1)
-
-    ask(bot, state, update_id=3)
-
-    assert bot.texts()[-1] == labelled("Third.")
-
-
-def test_chat_cooldown_is_per_chat(state, seed_conn, no_search):
+def test_chat_questions_of_two_chats_are_independent(state, seed_conn, no_search):
     state.allowed_chat_ids = frozenset({CHAT, 43})
     map_story(state, seed_conn)
     map_story(state, seed_conn, chat_id=43)
@@ -1121,29 +1091,8 @@ def test_chat_cooldown_is_per_chat(state, seed_conn, no_search):
     assert bot.texts(43) == [labelled("B.")]
 
 
-@pytest.mark.parametrize(
-    "elapsed, expected",
-    [(None, 0.0), (0, 10.0), (3.5, 6.5), (9.999, 0.001), (10, 0.0), (60, 0.0)],
-)
-def test_cooldown_left(state, monkeypatch, elapsed, expected):
-    monkeypatch.setattr(config, "CHAT_COOLDOWN_SECONDS", 10)
-    if elapsed is not None:
-        state.last_question_at[CHAT] = NOW
-
-    left = app.cooldown_left(state, CHAT, NOW + timedelta(seconds=elapsed or 0))
-
-    assert left == pytest.approx(expected)
-
-
-def test_cooldown_left_other_chat_is_free(state):
-    state.last_question_at[CHAT] = NOW
-
-    assert app.cooldown_left(state, 43, NOW) == 0.0
-
-
-def test_chat_lock_serialises_questions_of_one_chat(state, seed_conn, no_search, monkeypatch):
+def test_chat_lock_serialises_questions_of_one_chat(state, seed_conn, no_search):
     """A second question waits for the first answer, then sees it in its history."""
-    monkeypatch.setattr(config, "CHAT_COOLDOWN_SECONDS", 0)
     map_story(state, seed_conn)
     started, release = threading.Event(), threading.Event()
     answers = iter(["First answer.", "Second answer."])
@@ -1530,20 +1479,6 @@ def test_reply_to_non_story_message_gets_not_a_story_even_during_a_conversation(
     assert state.chat_llm.call_count == 0
 
 
-def test_plain_text_follow_up_still_respects_the_cooldown(state, seed_conn, no_search, clock):
-    story_id = map_story(state, seed_conn)
-    state.chat_llm = FakeLLM([chat_reply("First.")])
-    bot = StubBot()
-    ask(bot, state, update_id=1)
-    clock.advance(1)
-
-    run(app.text_message(make_update(bot, "And then?", update_id=2), make_context(bot, state)))
-
-    assert bot.texts()[-1].startswith("Easy, one question every")
-    assert state.chat_llm.call_count == 1
-    assert chat_turns(seed_conn, story_id)[-1][1] == "First."
-
-
 # --- log_text_path: one INFO line per path, never the content -----------------------------
 
 SECRET_QUESTION = "zebra-quokka-7731 what about my bank?"
@@ -1615,16 +1550,6 @@ def test_log_path_too_long(state, seed_conn, caplog):
     lines = run_logged(caplog, app.text_message(make_update(bot, long_question, reply_to=77), make_context(bot, state)))
 
     assert lines == [f"chat {CHAT}: text -> too-long (story {story_id})"]
-
-
-def test_log_path_cooldown(state, seed_conn, caplog):
-    story_id = map_story(state, seed_conn)
-    state.last_question_at[CHAT] = NOW
-    bot = StubBot()
-
-    lines = run_logged(caplog, app.text_message(make_update(bot, SECRET_QUESTION, reply_to=77), make_context(bot, state)))
-
-    assert lines == [f"chat {CHAT}: text -> cooldown (story {story_id})"]
 
 
 def test_log_path_answer_failure_logs_no_content(state, seed_conn, no_search, caplog):
@@ -1908,3 +1833,502 @@ def test_redacting_formatter_masks_extra_secret_in_traceback(monkeypatch):
         text = format_record(formatter, "failed", sys.exc_info())
 
     assert "RuntimeError" in text and TAVILY not in text
+
+
+# --- chat queue: per-chat FIFO, limit, typing, deferred follow-ups -----------------------------
+
+
+def question_of(prompt):
+    return prompt.rsplit("<question>", 1)[1].split("</question>", 1)[0]
+
+
+class HeldLLM:
+    """A chat responder answering "Re: <question>"; questions in ``hold`` block until ``release``.
+
+    ``fail`` maps a question to an exception raised (after the hold) instead of answering.
+    """
+
+    def __init__(self, hold=(), fail=None):
+        self.hold = set(hold)
+        self.fail = fail or {}
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, prompt, schema, system):
+        question = question_of(prompt)
+        if question in self.hold:
+            self.started.set()
+            self.release.wait(5)
+        if question in self.fail:
+            return self.fail[question]
+        return chat_reply(f"Re: {question}")
+
+
+def exchange(question):
+    """How an answered ``question`` appears in the next prompt's history."""
+    return f'<turn role="user">{question}</turn>\n<turn role="assistant">Re: {question}</turn>'
+
+
+async def wait_until(predicate, timeout=5.0):
+    for _ in range(int(timeout / 0.005)):
+        if predicate():
+            return
+        await REAL_SLEEP(0.005)
+    raise AssertionError("condition not reached in time")
+
+
+def send(bot, state, text, update_id, *, reply_to=77, chat_id=CHAT):
+    """Start ``text_message`` for one message as a task (call it inside a running loop)."""
+    update = make_update(bot, text, reply_to=reply_to, update_id=update_id, chat_id=chat_id)
+    return asyncio.create_task(app.text_message(update, make_context(bot, state)))
+
+
+async def queue_up(bot, state, held, texts, *, first_reply_to=77, reply_to=77):
+    """Send ``texts[0]`` (held in the LLM), then queue each following text, one by one in order."""
+    tasks = [send(bot, state, texts[0], 1, reply_to=first_reply_to)]
+    await asyncio.to_thread(held.started.wait, 5)
+    for k, text in enumerate(texts[1:], start=1):
+        tasks.append(send(bot, state, text, k + 1, reply_to=reply_to))
+        await wait_until(lambda k=k: state.chat_waiting.get(CHAT, 0) == k)
+    return tasks
+
+
+async def other_tasks_after_settling():
+    """Tasks still pending besides the current one, after letting cancellations run."""
+    for _ in range(5):
+        await REAL_SLEEP(0)
+    return [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+
+
+def queue_is_clean(state, chat_id=CHAT):
+    lock = state.chat_locks.get(chat_id)
+    return state.chat_waiting == {} and (lock is None or not lock.locked())
+
+
+@pytest.fixture
+def typing_starts(monkeypatch):
+    """Chat ids for which ``keep_typing`` was started (the real one still runs)."""
+    started = []
+    real = app.keep_typing
+
+    def spy(bot, chat_id):
+        started.append(chat_id)
+        return real(bot, chat_id)
+
+    monkeypatch.setattr(app, "keep_typing", spy)
+    return started
+
+
+def quoted_id(bot, text):
+    """The message id ``text`` was sent as a reply to (None if not quoted)."""
+    params = next(kwargs.get("reply_parameters") for _, t, kwargs in bot.sent if t == text)
+    return None if params is None else params.message_id
+
+
+def test_chat_queued_questions_are_answered_in_order_with_history(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+    questions = ["One?", "Two?", "Three?", "Four?"]
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, questions)
+        calls_while_held = state.chat_llm.call_count
+        held.release.set()
+        await asyncio.gather(*tasks)
+        return calls_while_held
+
+    assert run(scenario()) == 1
+    assert bot.texts() == [labelled(f"Re: {q}") for q in questions]
+    assert [kwargs["reply_parameters"].message_id for _, _, kwargs in bot.sent] == [501, 502, 503, 504]
+    assert [question_of(c.prompt) for c in state.chat_llm.calls] == questions
+    for previous, call in zip(questions, state.chat_llm.calls[1:]):
+        assert exchange(previous) in call.prompt
+    assert app.QUEUE_FULL not in bot.texts()
+    assert not any("Easy" in t for t in bot.texts())
+    assert queue_is_clean(state)
+
+
+def test_chat_question_beyond_the_queue_limit_gets_queue_full(state, seed_conn, no_search, caplog):
+    story_id = map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["One?", "Two?", "Three?", "Four?"])
+        with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+            await app.text_message(make_update(bot, "Five?", reply_to=77, update_id=5), make_context(bot, state))
+        texts_when_full = bot.texts()
+        held.release.set()
+        await asyncio.gather(*tasks)
+        return texts_when_full
+
+    assert run(scenario()) == [app.QUEUE_FULL]
+    assert quoted_id(bot, app.QUEUE_FULL) == 505
+    assert state.chat_llm.call_count == 4
+    assert all("Five?" not in c.prompt for c in state.chat_llm.calls)
+    assert path_lines(caplog) == [f"chat {CHAT}: text -> queue-full (story {story_id})"]
+    assert queue_is_clean(state)
+
+
+def test_chat_queue_limit_is_per_chat(state, seed_conn, no_search):
+    state.allowed_chat_ids = frozenset({CHAT, 43})
+    map_story(state, seed_conn)
+    map_story(state, seed_conn, chat_id=43)
+    held = HeldLLM(hold={"One?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["One?", "Two?", "Three?", "Four?"])
+        await app.text_message(make_update(bot, "Other?", chat_id=43, reply_to=77, update_id=9),
+                               make_context(bot, state))
+        texts_43 = bot.texts(43)
+        held.release.set()
+        await asyncio.gather(*tasks)
+        return texts_43
+
+    assert run(scenario()) == [labelled("Re: Other?")]
+    assert app.QUEUE_FULL not in bot.texts()
+
+
+def test_chat_full_queue_refuses_without_llm_typing_or_counting(state, seed_conn, no_search, typing_starts):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM()
+    state.chat_waiting[CHAT] = config.CHAT_MAX_QUEUED_PER_CHAT
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert bot.texts() == [app.QUEUE_FULL]
+    assert quoted_id(bot, app.QUEUE_FULL) == 501
+    assert state.chat_llm.call_count == 0
+    assert typing_starts == [] and bot.actions == []
+    assert state.chat_waiting == {CHAT: config.CHAT_MAX_QUEUED_PER_CHAT}
+
+
+def test_chat_one_below_the_queue_limit_still_queues(state, seed_conn, no_search, monkeypatch):
+    """The limit counts waiting questions only, not the one being answered."""
+    monkeypatch.setattr(config, "CHAT_MAX_QUEUED_PER_CHAT", 1)
+    map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["One?", "Two?"])
+        await app.text_message(make_update(bot, "Three?", reply_to=77, update_id=3), make_context(bot, state))
+        held.release.set()
+        await asyncio.gather(*tasks)
+
+    run(scenario())
+
+    assert bot.texts() == [app.QUEUE_FULL, labelled("Re: One?"), labelled("Re: Two?")]
+
+
+# --- chat queue: cleanup of the counter, the lock and typing on every path ----------------------
+
+
+def test_chat_success_leaves_the_queue_clean(state, seed_conn, no_search, typing_starts):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = StubBot()
+
+    async def scenario():
+        await app.text_message(make_update(bot, "Why?", reply_to=77), make_context(bot, state))
+        return await other_tasks_after_settling()
+
+    assert run(scenario()) == []
+    assert typing_starts == [CHAT]
+    assert queue_is_clean(state)
+
+
+def test_chat_llm_error_is_quoted_and_the_next_question_still_runs(state, seed_conn, no_search, typing_starts):
+    story_id = map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"}, fail={"One?": LLMError("down")})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["One?", "Two?"])
+        held.release.set()
+        await asyncio.gather(*tasks)
+        return await other_tasks_after_settling()
+
+    assert run(scenario()) == []
+    assert bot.texts() == [app.CHAT_UNAVAILABLE, labelled("Re: Two?")]
+    assert quoted_id(bot, app.CHAT_UNAVAILABLE) == 501
+    assert "One?" not in state.chat_llm.calls[1].prompt  # the failed exchange isn't history
+    assert [t[1] for t in chat_turns(seed_conn, story_id)] == ["Two?", "Re: Two?"]
+    assert typing_starts == [CHAT, CHAT]
+    assert queue_is_clean(state)
+
+
+def test_chat_pipeline_crash_leaves_the_queue_clean(state, seed_conn, no_search, monkeypatch, typing_starts):
+    map_story(state, seed_conn)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("qdrant exploded")
+
+    monkeypatch.setattr(app.pipeline, "answer_story_question", crash)
+    bot = StubBot()
+
+    async def scenario():
+        with pytest.raises(RuntimeError):
+            await app.text_message(make_update(bot, "Why?", reply_to=77), make_context(bot, state))
+        return await other_tasks_after_settling()
+
+    assert run(scenario()) == []
+    assert typing_starts == [CHAT]
+    assert queue_is_clean(state)
+
+
+def test_chat_send_failure_leaves_the_queue_clean(state, seed_conn, no_search, typing_starts):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+    bot = FlakyBot([TelegramError("Forbidden")])
+
+    async def scenario():
+        with pytest.raises(TelegramError):
+            await app.text_message(make_update(bot, "Why?", reply_to=77), make_context(bot, state))
+        return await other_tasks_after_settling()
+
+    assert run(scenario()) == []
+    assert typing_starts == [CHAT]
+    assert queue_is_clean(state)
+
+
+def test_chat_question_cancelled_while_waiting_leaves_the_queue_clean(state, seed_conn, no_search, typing_starts):
+    map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        first, second = await queue_up(bot, state, held, ["One?", "Two?"])
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        waiting_after_cancel = dict(state.chat_waiting)
+        held.release.set()
+        await first
+        return waiting_after_cancel, await other_tasks_after_settling()
+
+    waiting_after_cancel, pending = run(scenario())
+
+    assert waiting_after_cancel == {}
+    assert pending == []
+    assert bot.texts() == [labelled("Re: One?")]
+    assert state.chat_llm.call_count == 1
+    assert queue_is_clean(state)
+
+
+def test_chat_queued_question_shows_typing_while_waiting(state, seed_conn, no_search, typing_starts):
+    map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["One?", "Two?"])
+        started_while_waiting = list(typing_starts)
+        held.release.set()
+        await asyncio.gather(*tasks)
+        return started_while_waiting, await other_tasks_after_settling()
+
+    started_while_waiting, pending = run(scenario())
+
+    assert started_while_waiting == [CHAT, CHAT]
+    assert pending == []
+
+
+@pytest.mark.parametrize("text", ["   ", "x" * (config.CHAT_MAX_QUESTION_CHARS + 1)])
+def test_chat_refused_question_starts_no_typing(state, seed_conn, no_search, typing_starts, text):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    ask(bot, state, text)
+
+    assert typing_starts == [] and bot.actions == []
+    assert queue_is_clean(state)
+
+
+# --- chat queue: logs ---------------------------------------------------------------------------
+
+
+def test_chat_queue_logs_how_many_are_ahead_and_never_the_questions(state, seed_conn, no_search, caplog):
+    story_id = map_story(state, seed_conn)
+    secrets = ["okapi-1 one?", "okapi-2 two?", "okapi-3 three?", "okapi-4 four?", "okapi-5 five?"]
+    held = HeldLLM(hold={secrets[0]})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, secrets[:4])
+        await app.text_message(make_update(bot, secrets[4], reply_to=77, update_id=5), make_context(bot, state))
+        held.release.set()
+        await asyncio.gather(*tasks)
+
+    with caplog.at_level(logging.DEBUG):
+        run(scenario())
+
+    queued = [r.getMessage() for r in caplog.records if "queued" in r.getMessage()]
+    assert queued == [f"chat {CHAT}: text -> queued (story {story_id}, {k} ahead)" for k in (1, 2, 3)]
+    assert all(r.levelno == logging.INFO for r in caplog.records if "queued" in r.getMessage())
+    assert not any(s.split()[0] in caplog.text for s in secrets)
+
+
+def test_chat_question_with_nothing_ahead_logs_no_queued_line(state, seed_conn, no_search, caplog):
+    map_story(state, seed_conn)
+    state.chat_llm = FakeLLM([chat_reply()])
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        ask(StubBot(), state)
+
+    assert "queued" not in caplog.text
+
+
+# --- chat queue: plain follow-ups resolved when their turn comes --------------------------------
+
+
+def two_story_digest(state, seed_conn):
+    """Today's digest with stories A ("Headline 1", mapped to message 77) and B ("Headline 2")."""
+    seed_digest(seed_conn, stories=((("BBC", True),), (("Verge", True),)))
+    a, b = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS).stories
+    pipeline.record_story_messages(state.db_path, [(CHAT, 77, a.id)], NOW)
+    return a.id, b.id
+
+
+def test_plain_follow_up_while_busy_continues_the_story_in_flight(state, seed_conn, no_search, caplog):
+    a_id, b_id = two_story_digest(state, seed_conn)
+    discuss(state, seed_conn, b_id, NOW - timedelta(minutes=5))  # B was the latest before A's question
+    held = HeldLLM(hold={"About A?"})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["About A?", "And then?"], reply_to=None)
+        held.release.set()
+        await asyncio.gather(*tasks)
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(scenario())
+
+    follow_up_prompt = state.chat_llm.calls[1].prompt
+    assert "Headline 1" in follow_up_prompt and "Headline 2" not in follow_up_prompt
+    assert exchange("About A?") in follow_up_prompt
+    assert bot.texts() == [labelled("Re: About A?"), labelled("Re: And then?")]
+    assert bot.sent[1][2]["reply_parameters"].message_id == 502
+    assert [t[1] for t in chat_turns(seed_conn, a_id)][-2:] == ["And then?", "Re: And then?"]
+    assert f"chat {CHAT}: text -> queued (story resolved when its turn comes, 1 ahead)" in caplog.text
+    assert f"chat {CHAT}: text -> follow-up (story {a_id})" in path_lines(caplog)
+    assert queue_is_clean(state)
+
+
+def test_plain_follow_up_while_busy_gets_hint_if_nothing_to_continue(state, seed_conn, no_search, caplog, typing_starts):
+    story_id = map_story(state, seed_conn)
+    held = HeldLLM(hold={"One?"}, fail={"One?": LLMError("down")})
+    state.chat_llm = FakeLLM(held)
+    bot = StubBot()
+
+    async def scenario():
+        tasks = await queue_up(bot, state, held, ["One?", "And then?"], reply_to=None)
+        held.release.set()
+        await asyncio.gather(*tasks)
+        return await other_tasks_after_settling()
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        pending = run(scenario())
+
+    assert bot.texts() == [app.CHAT_UNAVAILABLE, app.TEXT_HINT]
+    assert state.chat_llm.call_count == 1
+    assert chat_turns(seed_conn, story_id) == []
+    assert path_lines(caplog)[-1] == f"chat {CHAT}: text -> hint"
+    assert pending == []
+    assert queue_is_clean(state)
+
+
+def test_plain_text_in_idle_chat_without_story_gets_hint_at_once(state, typing_starts):
+    state.chat_llm = FakeLLM()
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
+
+    assert bot.texts() == [app.TEXT_HINT]
+    assert typing_starts == [] and bot.actions == []
+    assert state.chat_llm.call_count == 0
+    assert state.chat_locks == {} and state.chat_waiting == {}
+
+
+def test_plain_text_in_idle_chat_is_resolved_on_arrival(state, seed_conn, no_search, monkeypatch):
+    """Idle chat: the story is looked up before answer_reply, which gets it (no resolver)."""
+    story_id = map_story(state, seed_conn)
+    discuss(state, seed_conn, story_id, NOW)
+    seen = []
+
+    async def fake_answer_reply(update, context, sent, *, path="answered", resolve=None):
+        seen.append((sent.story.id if sent else None, path, resolve))
+
+    monkeypatch.setattr(app, "answer_reply", fake_answer_reply)
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
+
+    assert seen == [(story_id, "follow-up", None)]
+
+
+def test_plain_text_in_busy_chat_defers_the_lookup(state, monkeypatch):
+    lookups, seen = [], []
+    monkeypatch.setattr(app.pipeline, "lookup_followup_story", lambda *a: lookups.append(a))
+
+    async def fake_answer_reply(update, context, sent, *, path="answered", resolve=None):
+        seen.append((sent, path, resolve is not None))
+
+    monkeypatch.setattr(app, "answer_reply", fake_answer_reply)
+    state.chat_waiting[CHAT] = 1
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "And then?"), make_context(bot, state)))
+
+    assert seen == [(None, "follow-up", True)]
+    assert lookups == []
+
+
+# --- _queue_busy and answer_reply's arguments ---------------------------------------------------
+
+
+def test_queue_busy_false_for_an_unknown_chat(state):
+    assert app._queue_busy(state, CHAT) is False
+
+
+def test_queue_busy_false_with_a_free_lock_and_nobody_waiting(state):
+    state.chat_locks[CHAT] = asyncio.Lock()
+
+    assert app._queue_busy(state, CHAT) is False
+
+
+def test_queue_busy_true_when_someone_waits_even_if_the_lock_is_free(state):
+    state.chat_locks[CHAT] = asyncio.Lock()
+    state.chat_waiting[CHAT] = 1
+
+    assert app._queue_busy(state, CHAT) is True
+
+
+def test_queue_busy_true_while_the_lock_is_held(state):
+    async def check():
+        lock = state.chat_locks.setdefault(CHAT, asyncio.Lock())
+        async with lock:
+            return app._queue_busy(state, CHAT), app._queue_busy(state, 43)
+
+    assert run(check()) == (True, False)
+
+
+def test_answer_reply_needs_a_story_or_a_resolver(state):
+    bot = StubBot()
+
+    with pytest.raises(ValueError):
+        run(app.answer_reply(make_update(bot, "Why?"), make_context(bot, state), None))
+    assert bot.sent == []

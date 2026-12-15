@@ -97,7 +97,10 @@ CHAT_HISTORY_TURNS = 6  # previous messages (user + assistant) about this story 
 # if its last turn is at most this old; otherwise the user gets the "use Reply" hint.
 CHAT_FOLLOWUP_WINDOW_MINUTES = 30
 CHAT_MAX_QUESTION_CHARS = 1000  # longer questions are refused (prompt size, abuse)
-CHAT_COOLDOWN_SECONDS = 10  # min. gap between two questions of one chat (free-tier Gemini quota)
+# Questions sent while an answer is being written wait their turn (never
+# refused for being fast); only beyond this many waiting (not counting the one
+# being answered) is a question refused, to protect the free-tier Gemini quota.
+CHAT_MAX_QUEUED_PER_CHAT = 3
 CHAT_MAX_ANSWER_CHARS = 2500  # the answer text is cut to this (plain text, before escaping)
 # Background floor: minimum dense cosine similarity between the query (headline
 # + question, bge query prefix) and an archive article. Without it RRF always
