@@ -59,7 +59,7 @@ This is where the pipeline becomes a **product**. M1–M3 produce data; M4 deliv
 - **Overlapping work:**
   - an `asyncio.Lock` per job type: an ingest still running when the next one fires is skipped;
   - `/digest` during the daily build waits for it, then re-sends;
-  - per-chat locks plus a 10 s cooldown for chat questions.
+  - per-chat locks plus a 10 s cooldown for chat questions (*changed in M5: the cooldown became a FIFO queue, see M5*).
 
 ### Formatting (`bot/format.py`)
 - Telegram **HTML** parse mode, with **everything from the DB or the LLM escaped** (`html.escape`).
@@ -144,7 +144,7 @@ This is where the pipeline becomes a **product**. M1–M3 produce data; M4 deliv
 - **Conversation memory is per story and per digest;** there's no cross-story memory.
 - **Chat isn't evaluated automatically:** faithfulness was spot-checked by hand. An LLM-as-judge on a small golden set would be the next step.
 - **No rate limiter for big bursts** (a fixed 0.3 s spacing); PTB's `AIORateLimiter` would handle many users.
-- **Follow-ups without Reply count every message:** within the 30-minute window even "thanks" becomes a Gemini call (the cooldown limits it). Classifying short non-questions first would save quota.
+- **Follow-ups without Reply count every message:** within the 30-minute window even "thanks" becomes a Gemini call (the cooldown limits it; *since M5 the queue caps it at 3 waiting*). Classifying short non-questions first would save quota.
 
 ---
 
@@ -203,7 +203,7 @@ A handler in **group -1** runs before all others and raises `ApplicationHandlerS
 
 1. The access gate passes.
 2. The replied-to message id maps to a story (`story_messages`).
-3. The question is checked (not empty, ≤ 1,000 characters), then the per-chat cooldown and the per-chat lock.
+3. The question is checked (not empty, ≤ 1,000 characters), then the per-chat cooldown and the per-chat lock (*M5: the cooldown was replaced by a queue*).
 4. A typing indicator starts.
 5. In a thread: load the story's articles (cited first, one per outlet, ≤ 8); run a hybrid search for background (headline + question, same topic, last 10 days, excluding the cluster, similarity ≥ 0.70); load the last 6 turns.
 6. Build the prompt with tagged, defused blocks and make one call to the chat LLM.

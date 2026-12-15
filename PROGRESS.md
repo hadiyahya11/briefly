@@ -11,7 +11,9 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | 2 | Index and clustering | Done 2026-12-08 |
 | 3 | Digest (Gemini) | Done 2026-12-09 |
 | 4 | Telegram bot | Done 2026-12-14 |
-| 5 | Polish and deploy | Not started |
+| 5 | Smarter answers and capacity | Done 2026-12-15 |
+| 6 | Multi-user product | Not started (on the user's go) |
+| 7 | Deploy and showcase | Not started (on the user's go) |
 
 ## Done so far
 
@@ -83,7 +85,7 @@ Target: demo-ready around 2026-12-15.
 - one Qdrant client per process;
 - HTML formatting;
 - the `story_messages` and `chat_turns` tables;
-- reply-to-story RAG chat: cluster articles + hybrid-search background + last N turns, with citations and a cooldown.
+- reply-to-story RAG chat: cluster articles + hybrid-search background + last N turns, with citations and a cooldown (replaced by a FIFO queue in M5).
 
 **M5:**
 - Dockerfile and docker-compose;
@@ -134,8 +136,24 @@ Target: demo-ready around 2026-12-15.
 - 1316 tests passing.
 - Study doc: `docs/milestones/M4-bot-and-rag.md`.
 
+### M5: smarter answers and more capacity (2026-12-14/15, agent-implemented)
+- **Per-job models:** digest on `gemini-3.5-flash`; chat on `gemini-3.5-flash-lite` → `3.1-flash-lite` → `3.5-flash`. The free quota is per model; Flash ran out after ~20 requests a day. Groq was dropped: its free tier is 100 RPD, 8K TPM.
+- **Answer provenance:** `source` (articles/general/web/mixed) reconciled against the citations; labels 📰 / ℹ️ / 🌐; general knowledge only for definitions and background.
+- **Two-stage web search (Tavily):**
+  - triggered when the model flags it, or when the answer relies on general knowledge;
+  - 3 snippets; 30/day cap (20 for the general trigger);
+  - query capped and never logged; web text defused;
+  - stage 2 skipped after a slow stage 1; any stage-2 error falls back to stage 1.
+- **Per-chat FIFO queue** instead of the 10 s cooldown (max 3 waiting); plain follow-ups resolved when their turn comes.
+- 1625 tests passing.
+- Study doc: `docs/milestones/M5-smarter-answers.md`.
+
 ## Next steps
-**M5: deploy and polish** (Docker, VPS, prune, README, demo GIF, final mock interview). Wait for the user's go.
+**Goal (user, 2026-12-15):** a public link recruiters can try, built like a product.
+- **M6, multi-user product:** open access with caps and a max number of users; a `users` table; onboarding; an inline-keyboard topic picker from a catalog; per-user delivery time; per-user/global caps (free tier); /pause /forget /privacy; admin /stats; 2–3 new topics.
+- **M7, deploy and showcase:** Docker, VPS, README with a "Try it" link and GIF, monitoring, pruning, final mock interview.
+
+Each starts only on the user's go. Plan: ~/.claude/plans/compressed-jumping-whale-of-e67be6a9-9243-4b90-8aba-25e6f4a5cb4a.md
 
 ## Design decisions
 - **SQLite and Qdrant together:** SQLite is the source of truth (articles, clusters, digests, message map, chat history). Qdrant is a search index that can be rebuilt from it, linked by the article `id`.

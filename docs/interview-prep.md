@@ -7,7 +7,8 @@ Study sheet for talking about Briefly in interviews. Each milestone has its own 
 - [M2: Index and clustering](milestones/M2-index-and-clustering.md)
 - [M3: Digest, LLM layer and clustering eval](milestones/M3-digest-and-llm.md)
 - [M4: Telegram bot and RAG chat](milestones/M4-bot-and-rag.md)
-- M5: Deploy (coming)
+- [M5: Smarter answers and more capacity](milestones/M5-smarter-answers.md)
+- M6: Multi-user product (planned)
 
 **How to use it:** read the talking points, then answer each question out loud *without looking*, in about 1 minute. A good answer covers **what** you did, **why** (the trade-off you made) and **what you'd improve**.
 
@@ -56,5 +57,5 @@ Briefly is a Telegram bot that sends a daily news recap on AI, science and sport
 
 ---
 
-## Final mock interview (after M5)
+## Final mock interview (after M7)
 *(to be run and recorded at the end of the project)*
