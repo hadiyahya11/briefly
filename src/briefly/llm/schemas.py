@@ -14,7 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 # where a chat answer comes from (ChatAnswer.source, chat.answer.ChatReply.source)
-Source = Literal["articles", "general", "mixed"]
+Source = Literal["articles", "general", "web", "mixed"]
 
 
 class StorySummary(BaseModel):
@@ -79,7 +79,7 @@ class PairLabels(BaseModel):
 class ChatAnswer(BaseModel):
     """The answer to a user's question about one story (reply-to-story chat).
 
-    ``source`` and ``needs_web_search`` make the provenance explicit: story
+    ``source``, ``web_cited`` and ``needs_web_search`` make the provenance explicit: story
     facts may only come from the articles, but definitions and background may
     use the model's general knowledge, and the user is told which is which
     (a label above the answer). They have no defaults on purpose: an answer
@@ -92,7 +92,8 @@ class ChatAnswer(BaseModel):
             "The answer in plain text (no Markdown, no HTML), a few short paragraphs separated by "
             "blank lines, saying which source reports what. Story facts only from the articles; "
             "any general-knowledge part is introduced as such (e.g. \"Generally, ...\"), never "
-            "attributed to an outlet. If neither answers the question, say so plainly."
+            "attributed to an outlet; anything from a <web> result is attributed to its site "
+            "(\"According to example.com, ...\"). If nothing answers the question, say so plainly."
         )
     )
     cited_ids: list[int] = Field(
@@ -105,19 +106,30 @@ class ChatAnswer(BaseModel):
         description=(
             "Where the answer comes from: \"articles\" = only the provided story/background "
             "articles; \"general\" = only your own general knowledge (nothing from the articles, "
-            "cited_ids empty); \"mixed\" = article facts plus general-knowledge explanation."
+            "cited_ids empty); \"web\" = relies on the <web> results (nothing from the articles); "
+            "\"mixed\" = article facts plus general-knowledge explanation and/or web results."
+        )
+    )
+    web_cited: list[int] = Field(
+        description=(
+            "The n of each <web> result the answer relies on; empty if none was used or no <web> "
+            "results were provided."
         )
     )
     needs_web_search: bool = Field(
         description=(
             "True when neither the articles nor reliable general knowledge answer the question: "
             "events after your knowledge, very recent or niche facts, current prices or standings, "
-            "later developments of this story. False otherwise."
+            "later developments of this story. False otherwise, and always false when <web> "
+            "results are provided (the search was already done)."
         )
     )
     search_query: str = Field(
         description=(
-            "If needs_web_search is true: a concise English web search query (a few keywords) that "
-            "would answer the question. Empty string if needs_web_search is false."
+            "Whenever needs_web_search is true or source is \"general\" or \"mixed\": a concise, "
+            "standalone English web search query (a few keywords) that would answer the question, "
+            "with references (\"it\", \"he\", \"the second one\") replaced by the names they refer to "
+            "in the story or conversation. Empty string only when source is \"articles\" and "
+            "needs_web_search is false."
         )
     )

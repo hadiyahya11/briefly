@@ -16,13 +16,28 @@ Context for one question, in order of trust:
    ``CHAT_HISTORY_TURNS`` turns), so follow-ups like "and the other one?"
    resolve.
 
-Then **one** structured LLM call (``ChatAnswer``), and its cited ids are
+Then a structured LLM call (``ChatAnswer``), and its cited ids are
 checked against the ids actually put in the prompt: an id the model invents
 (or copies from an article text) is dropped rather than turned into a link.
 The answer may use general knowledge for definitions and background (never
 for story facts); ``source`` says which, and is sanity-checked against the
-citations (``reconcile_source``). ``needs_web_search`` / ``search_query``
-flag questions neither the articles nor general knowledge can answer.
+citations (``reconcile_source``).
+
+**Web search (two stages).** When that first answer sets
+``needs_web_search``, or relies on general knowledge (source "general" or
+"mixed", with ``WEB_SEARCH_ON_GENERAL_KNOWLEDGE``: the model rarely flags
+niche terms it can describe vaguely), and a search function is configured
+and the daily cap allows it, the model's ``search_query`` (or else the
+question; capped, never logged) goes to the web search, and a **second**
+call gets the same prompt plus a ``<web>`` block of results. Its
+``needs_web_search`` is ignored: at most two LLM calls and one search per
+question, no loops. Whenever the search can't help (disabled, capped,
+skipped because the first call was already slow, failed, no results, or
+the second call fails for any reason), the first answer is
+returned as it is (``ChatReply.web_search``); the bot then says a web
+search would help but isn't available only if the model flagged it. The
+first call always runs without web results, so an answer purely from the
+articles costs one call and no search credit.
 
 ``answer_question`` doesn't save anything: the caller records the turns only
 once the answer has been delivered, so a failed send leaves no half-turn in
@@ -30,9 +45,12 @@ the history.
 """
 import logging
 import sqlite3
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+
+from typing import Literal
 
 from qdrant_client import QdrantClient
 
@@ -42,8 +60,15 @@ from briefly.index.store import hybrid_search
 from briefly.llm.client import LLMClient, LLMError
 from briefly.llm.prompts import CHAT_SYSTEM, build_chat_prompt
 from briefly.llm.schemas import ChatAnswer, Source
+from briefly.web.search import DailyCap, WebResult, WebSearch, WebSearchError, clean_query, is_http_url
 
 logger = logging.getLogger(__name__)
+
+# what happened to the web search for one question (ChatReply.web_search, logged)
+WebSearchStatus = Literal["not-needed", "disabled", "capped", "skipped", "failed", "empty", "used"]
+# why a search was attempted: the model's needs_web_search flag, a first answer
+# relying on general knowledge (config.WEB_SEARCH_ON_GENERAL_KNOWLEDGE), or not at all
+WebTrigger = Literal["flag", "general", "none"]
 
 
 @dataclass(frozen=True)
@@ -53,9 +78,14 @@ class ChatReply:
     ``cited_articles`` are the rows of ``cited_ids`` (story and background),
     in citation order, for the source links. ``background_ids`` are the
     archive articles that were in the prompt, cited or not (for logs/evals).
-    ``source`` is where the answer comes from ("articles", "general",
-    "mixed"), shown as a label above it; ``needs_web_search`` and
-    ``search_query`` flag a question only a web search could answer.
+    ``source`` is where the answer comes from ("articles", "general", "web",
+    "mixed"), shown as a label above it; ``needs_web_search`` is the first
+    answer's flag (a question only a web search could answer) and
+    ``search_query`` the cleaned query (``""`` when not needed).
+    ``web_search`` says what happened to the search; ``web_results_used``
+    are the web results the final answer validly cited, for the links.
+    ``prompt_chars`` and ``model`` describe the call that wrote ``answer``
+    (the second one when the web was used).
     """
 
     answer: str
@@ -68,18 +98,58 @@ class ChatReply:
     source: Source
     needs_web_search: bool
     search_query: str
+    web_search: WebSearchStatus = "not-needed"
+    web_results_used: tuple[WebResult, ...] = ()
+    web_trigger: WebTrigger = "none"
+
+    @property
+    def web_search_unavailable(self) -> bool:
+        """The model said only the web could answer, and no search produced this answer: a note says so.
+
+        Only for the "flag" trigger: a general-knowledge answer whose
+        verification search couldn't run is still a complete answer (and
+        labelled as general knowledge), so it gets no note.
+        """
+        return self.needs_web_search and self.web_search != "used"
+
+    @property
+    def web_search_found_nothing(self) -> bool:
+        """The model asked for a search, it ran, and the answer used none of it: a note says it was tried.
+
+        Only for the "flag" trigger: after a general-knowledge search, an
+        answer that cites no web result is simply the first answer confirmed
+        (or the articles sufficed), nothing the user needs to be told.
+        """
+        return self.web_trigger == "flag" and self.web_search == "used" and not self.web_results_used
 
 
-def reconcile_source(source: Source, cited_ids: Sequence[int], *, story_id: int | None = None) -> Source:
+def reconcile_source(
+    source: Source,
+    cited_ids: Sequence[int],
+    *,
+    web_cited: Sequence[int] = (),
+    story_id: int | None = None,
+) -> Source:
     """``source`` corrected against the (validated) citations.
 
-    "general" with citations is a contradiction, and the citations are the
-    more concrete signal (they name actual articles, and they become the
-    "Sources:" links under the answer), so it becomes "mixed". "articles" with no
-    valid citation is kept (an answer like "the articles don't say" is still
-    about the articles, and the model may just have left cited_ids empty);
-    it's only logged, since guessing "general" there could mislabel it.
+    Citations are the more concrete signal (they name actual articles and
+    web results, and become the links under the answer), so they win:
+
+    * any valid web citation: "mixed" with article citations, else "web"
+      (whatever the model said);
+    * "web" without a valid web citation can't be right: it becomes
+      "general", then the next rule applies;
+    * "general" with article citations is a contradiction: "mixed".
+
+    "articles" with no valid citation is kept (an answer like "the articles
+    don't say" is still about the articles, and the model may just have left
+    cited_ids empty); it's only logged, since guessing "general" there could
+    mislabel it.
     """
+    if web_cited:
+        return "mixed" if cited_ids else "web"
+    if source == "web":
+        source = "general"
     if source == "general" and cited_ids:
         return "mixed"
     if source == "articles" and not cited_ids:
@@ -161,6 +231,94 @@ def find_background(
     return db.get_articles(conn, [hit.id for hit in hits])
 
 
+@dataclass(frozen=True)
+class _Checked:
+    """One LLM answer after validation against what its prompt contained."""
+
+    answer: str
+    cited: tuple[int, ...]
+    web_cited: tuple[int, ...]
+
+
+def _check_answer(
+    result: ChatAnswer, provided: dict, web_results: Sequence[WebResult], *, story_id: int
+) -> _Checked:
+    """Truncate the answer and keep only citations of what the prompt contained (logs the rest).
+
+    Returns an empty ``answer`` when the model wrote none; the caller decides
+    what that means (an error for the first call, "keep the first answer" for
+    the second).
+    """
+    answer = truncate(result.answer, config.CHAT_MAX_ANSWER_CHARS)
+    cited = tuple(dict.fromkeys(i for i in result.cited_ids if i in provided))
+    dropped = [i for i in result.cited_ids if i not in provided]
+    if dropped:
+        logger.warning("story %s: dropped cited ids not in the prompt: %s", story_id, dropped)
+    in_range = range(1, len(web_results) + 1)
+    web_cited = tuple(dict.fromkeys(n for n in result.web_cited if n in in_range))
+    dropped_web = [n for n in result.web_cited if n not in in_range]
+    if dropped_web and web_results:  # without web results the field is meaningless: ignored quietly
+        logger.warning("story %s: dropped web citations not in the prompt: %s", story_id, dropped_web)
+    return _Checked(answer=answer, cited=cited, web_cited=web_cited)
+
+
+def fallback_query(headline: str, question: str) -> str:
+    """The search query when the model wrote none: the question, with the headline first if it's short.
+
+    A short question ("what score did it get?", "who is he?") has no topic
+    words of its own, and the headline always does, so it goes first; a
+    longer question is usually self-contained and the headline would only
+    dilute it. Short = under 8 words or under 60 characters.
+    """
+    question = question.strip()
+    if len(question.split()) < 8 or len(question) < 60:
+        return f"{headline.strip()} {question}".strip()
+    return question
+
+
+def search_for_answer(
+    web_search: WebSearch | None,
+    web_cap: DailyCap | None,
+    query: str,
+    *,
+    now: datetime,
+    story_id: int,
+    general: bool = False,
+) -> tuple[WebSearchStatus, list[WebResult]]:
+    """Run the web search if allowed: ``(status, results)``; never raises.
+
+    The cap is taken *before* searching, so a failed request counts too
+    (it may have cost a credit). Any error is logged without the query (it's
+    model output and may echo the question) and gives "failed"; only
+    http(s) results are kept, in case an injected ``web_search`` is laxer
+    than ``search_web``. ``general`` marks a search triggered by a
+    general-knowledge answer, which has its own, smaller share of the cap.
+    """
+    if web_search is None:
+        return "disabled", []
+    if not query:
+        logger.warning("story %s: web search needed but there is no query", story_id)
+        return "failed", []
+    if web_cap is not None and not web_cap.try_acquire(now, general=general):
+        limit = web_cap.general_limit if general else web_cap.limit
+        logger.warning(
+            "story %s: web search skipped: daily cap of %d %ssearches reached",
+            story_id, limit, "general-knowledge " if general else "",
+        )
+        return "capped", []
+    try:
+        results = [r for r in web_search(query) if is_http_url(r.url)]
+    except WebSearchError as exc:
+        logger.warning("story %s: web search failed: %s", story_id, exc)
+        return "failed", []
+    except Exception as exc:  # a bug or an unexpected library error: still answer
+        logger.warning("story %s: web search failed (%s)", story_id, type(exc).__name__)
+        return "failed", []
+    if not results:
+        return "empty", []
+    return "used", results
+
+
 def answer_question(
     conn: sqlite3.Connection,
     qdrant: QdrantClient,
@@ -170,14 +328,27 @@ def answer_question(
     story: db.SentStory,
     question: str,
     now: datetime | None = None,
+    web_search: WebSearch | None = None,
+    web_cap: DailyCap | None = None,
+    search_on_general: bool = config.WEB_SEARCH_ON_GENERAL_KNOWLEDGE,
+    skip_after_seconds: float = config.WEB_SEARCH_SKIP_AFTER_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> ChatReply:
-    """Answer ``question`` about ``story`` with one LLM call; nothing is saved.
+    """Answer ``question`` about ``story``: one LLM call, or two with a web search; nothing is saved.
 
     ``qdrant`` is the shared client (the bot passes its ``LockedQdrant``);
-    ``now`` (aware) dates the background window.
+    ``now`` (aware) dates the background window and the daily cap.
+    ``web_search`` (None = disabled) and ``web_cap`` (None = no cap) are
+    injected, so tests run without network; see the module docstring for
+    the two-stage flow. ``search_on_general`` also searches when the first
+    answer's (reconciled) source is "general" or "mixed", i.e. it relies on
+    the model's own knowledge. When the first call alone took more than
+    ``skip_after_seconds`` (``clock``, injectable for tests), there is no
+    search and no second call (status "skipped").
 
     Raises:
-        LLMError: the call failed or the answer was empty.
+        LLMError: the first call failed or its answer was empty (a failing
+            second call only falls back to the first answer).
     """
     if now is None:
         now = datetime.now(timezone.utc)
@@ -192,44 +363,96 @@ def answer_question(
     story_rows = select_story_articles(cluster_rows, story.story.cited_ids)
     background = find_background(conn, qdrant, story, question, now=now)
     history = db.get_chat_turns(conn, chat_id, story_id, config.CHAT_HISTORY_TURNS)
-
-    prompt = build_chat_prompt(
-        story.story, story_rows, background, history, question, story_date=story.digest_created_at
-    )
-    result = llm.generate(prompt, ChatAnswer, system=CHAT_SYSTEM)
-
-    answer = truncate(result.answer, config.CHAT_MAX_ANSWER_CHARS)
-    if not answer:
-        raise LLMError(f"story {story_id}: the LLM returned an empty answer")
-
     provided = {row["id"]: row for row in [*story_rows, *background]}
-    cited = tuple(dict.fromkeys(i for i in result.cited_ids if i in provided))
-    dropped = [i for i in result.cited_ids if i not in provided]
-    if dropped:
-        logger.warning("story %s: dropped cited ids not in the prompt: %s", story_id, dropped)
+
+    def prompt_for(web_results: Sequence[WebResult] = ()) -> str:
+        return build_chat_prompt(
+            story.story, story_rows, background, history, question,
+            story_date=story.digest_created_at, web_results=web_results,
+        )
+
+    # stage 1: articles, background and general knowledge only
+    started = clock()
+    prompt = prompt_for()
+    first = llm.generate(prompt, ChatAnswer, system=CHAT_SYSTEM)
+    first_model = getattr(llm, "last_model", None) or "unknown"
+    checked = _check_answer(first, provided, (), story_id=story_id)
+    if not checked.answer:
+        raise LLMError(f"story {story_id}: the LLM returned an empty answer")
+    final, final_prompt, final_model = first, prompt, first_model
+
+    first_source = reconcile_source(first.source, checked.cited, story_id=story_id)
+    trigger: WebTrigger = "none"
+    if first.needs_web_search:
+        trigger = "flag"
+    elif search_on_general and first_source in ("general", "mixed"):
+        trigger = "general"
+    search_query = (
+        clean_query(first.search_query, fallback_query(story.story.headline, question)) if trigger != "none" else ""
+    )
+    status: WebSearchStatus = "not-needed"
+    results: list[WebResult] = []
+    web_model = "-"
+    if trigger != "none":
+        stage1_seconds = clock() - started
+        if stage1_seconds > skip_after_seconds:
+            logger.warning(
+                "story %s: web search skipped: the first answer took %.0f s (limit %g s)",
+                story_id, stage1_seconds, skip_after_seconds,
+            )
+            status = "skipped"
+        else:
+            status, results = search_for_answer(
+                web_search, web_cap, search_query, now=now, story_id=story_id, general=trigger == "general"
+            )
+
+    # stage 2: the same context plus the web results; its needs_web_search is ignored
+    # Anything going wrong here (LLM, prompt building, validation, a bug) keeps
+    # the first answer: the user must never lose an answer to the extra step.
+    if status == "used":
+        try:
+            web_prompt = prompt_for(results)
+            second = llm.generate(web_prompt, ChatAnswer, system=CHAT_SYSTEM)
+            web_model = getattr(llm, "last_model", None) or "unknown"
+            second_checked = _check_answer(second, provided, results, story_id=story_id)
+            if not second_checked.answer:
+                raise LLMError("empty answer")
+        except Exception as exc:
+            # only our own LLMError messages are known to be safe to log (no question, query or key)
+            detail = f": {exc}" if isinstance(exc, LLMError) else ""
+            logger.warning(
+                "story %s: answer with web results failed (%s%s), keeping the first answer",
+                story_id, type(exc).__name__, detail,
+            )
+            status, results, web_model = "failed", [], "-"
+        else:
+            final, final_prompt, final_model, checked = second, web_prompt, web_model, second_checked
+
+    cited = checked.cited
     background_ids = tuple(row["id"] for row in background)
     # trust the citations over the model's own flag: it may forget to set it
-    used_background = bool(set(cited) & set(background_ids)) or (result.used_background and bool(background))
+    used_background = bool(set(cited) & set(background_ids)) or (final.used_background and bool(background))
+    source = reconcile_source(final.source, cited, web_cited=checked.web_cited, story_id=story_id)
+    web_used = tuple(results[n - 1] for n in checked.web_cited) if results else ()
 
-    source = reconcile_source(result.source, cited, story_id=story_id)
-    search_query = result.search_query.strip() if result.needs_web_search else ""
-
-    model = getattr(llm, "last_model", None) or "unknown"
     logger.info(
         "story %s: answered (model=%s, prompt %d chars, %d story + %d background articles, %d history turns, "
-        "cited %s, source=%s, needs_web_search=%s)",
-        story_id, model, len(prompt), len(story_rows), len(background), len(history), list(cited),
-        source, result.needs_web_search,
+        "cited %s, source=%s, needs_web_search=%s, web_trigger=%s, web_search=%s, %d web results, web cited %s, web_model=%s)",
+        story_id, first_model, len(final_prompt), len(story_rows), len(background), len(history), list(cited),
+        source, first.needs_web_search, trigger, status, len(results), list(checked.web_cited), web_model,
     )
     return ChatReply(
-        answer=answer,
+        answer=checked.answer,
         cited_ids=cited,
         cited_articles=tuple(provided[i] for i in cited),
         used_background=used_background,
         background_ids=background_ids,
-        prompt_chars=len(prompt),
-        model=model,
+        prompt_chars=len(final_prompt),
+        model=final_model,
         source=source,
-        needs_web_search=result.needs_web_search,
+        needs_web_search=first.needs_web_search,
         search_query=search_query,
+        web_search=status,
+        web_results_used=web_used,
+        web_trigger=trigger,
     )

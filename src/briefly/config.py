@@ -125,6 +125,34 @@ CHAT_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash")
 CHAT_LLM_MAX_RETRIES = 1
 CHAT_LLM_TIMEOUT_SECONDS = 20  # leaves room in the 60 s budget for a fallback if the primary hangs
 CHAT_LLM_MAX_TOTAL_SECONDS = 60
+# Web search for chat (M5): when the first answer says only the web could
+# answer (ChatAnswer.needs_web_search), one Tavily search, then a second LLM
+# call with the results. Tavily's free plan gives 1,000 credits a month and a
+# "basic" search costs 1, so WEB_SEARCH_MAX_PER_DAY (global, all chats) keeps
+# a month under ~900. The search query is model output (it can be steered by
+# article text), so it is capped and only ever sent to Tavily, never logged.
+WEB_SEARCH_MAX_RESULTS = 3
+WEB_SEARCH_TIMEOUT_SECONDS = 10
+WEB_RESULT_CHARS = 1500  # text per web result in the prompt (Tavily snippets are ~400-1500 chars)
+WEB_SEARCH_MAX_QUERY_CHARS = 200
+WEB_SEARCH_MAX_PER_DAY = 30  # local day in DIGEST_TIMEZONE; in memory, so a restart resets it
+# Also search when the first answer relies on the model's own knowledge
+# (source "general" or "mixed"), not only when it flags needs_web_search:
+# Flash-Lite rarely flags niche terms it can describe vaguely ("What is
+# Terminal-Bench?" got a generic definition, even with a prompt nudge), and
+# a web search turns that unverified general knowledge into cited web facts.
+# Answers purely from the articles never search; WEB_SEARCH_MAX_PER_DAY bounds the cost.
+WEB_SEARCH_ON_GENERAL_KNOWLEDGE = True
+# Of the daily searches, the general-knowledge trigger may use at most this
+# many, so questions the model says only the web can answer (needs_web_search)
+# always keep WEB_SEARCH_MAX_PER_DAY - this slots.
+WEB_SEARCH_GENERAL_MAX_PER_DAY = 20
+# No search (and no second call) when the first answer alone took longer than
+# this: Gemini is slow or retrying, and the user has waited long enough.
+# Worst case with a search: just under this, plus the search timeout
+# (WEB_SEARCH_TIMEOUT_SECONDS), plus the second call's CHAT_LLM_MAX_TOTAL_SECONDS
+# and one request timeout of overshoot (~30 + 10 + 60 + 20 = ~120 s); typical ~3-4 s.
+WEB_SEARCH_SKIP_AFTER_SECONDS = 30
 # /digest: if a topic is still building after this long, the "Building…" note
 # is edited once to say Gemini is busy.
 DIGEST_PROGRESS_NOTE_SECONDS = 20
@@ -148,4 +176,6 @@ EVAL_THRESHOLDS = (0.10, 0.35, 0.01)  # sweep: start, stop (inclusive), step
 # secrets
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+# optional: without it the chat never searches the web (logged once at startup)
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY") or None
 ALLOWED_CHAT_IDS = {int(x) for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if x.strip()}

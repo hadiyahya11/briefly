@@ -33,6 +33,7 @@ from briefly.index.store import index_pending
 from briefly.ingest.fetch import ingest_all
 from briefly.llm.client import LLMClient
 from briefly.sources import Topic
+from briefly.web.search import DailyCap, WebSearch
 
 logger = logging.getLogger(__name__)
 
@@ -229,14 +230,22 @@ def answer_story_question(
     sent: db.SentStory,
     question: str,
     now: datetime,
+    *,
+    web_search: WebSearch | None = None,
+    web_cap: DailyCap | None = None,
 ) -> ChatReply:
     """``chat.answer_question`` on a connection of this thread (reads only; nothing is saved).
+
+    ``web_search`` / ``web_cap`` are passed through (None = no web search / no cap).
 
     Raises:
         LLMError: the call failed (the handler tells the user to try again).
     """
     with open_db(db_path) as conn:
-        return answer_question(conn, qdrant, llm, chat_id=sent.chat_id, story=sent, question=question, now=now)
+        return answer_question(
+            conn, qdrant, llm, chat_id=sent.chat_id, story=sent, question=question, now=now,
+            web_search=web_search, web_cap=web_cap,
+        )
 
 
 def record_chat_exchange(

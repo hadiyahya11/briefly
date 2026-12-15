@@ -19,16 +19,23 @@ from datetime import date
 
 from briefly import config
 from briefly.db import StoredStory
+from briefly.web.search import WebResult, domain, is_http_url
 
 REPLY_HINT = "Reply to this message to ask about this story."
-# provenance label above a chat answer, keyed by ChatAnswer.source
+# provenance label above a chat answer, keyed by ChatReply.source
 SOURCE_LABELS = {
     "articles": "📰 From the articles",
     "general": "ℹ️ General knowledge, not from the articles",
+    "web": "🌐 From the web",
     "mixed": "📰 + ℹ️ From the articles plus general knowledge",
 }
-# placeholder until web search exists (M5 step 4 replaces it)
-WEB_SEARCH_NOTE = "🌐 A web search could tell more: not enabled yet."
+# "mixed" when web results are cited too (articles + web, maybe general knowledge)
+MIXED_WEB_LABEL = "📰 + 🌐 From the articles and the web"
+# a web search was needed but couldn't run or didn't help (disabled, daily cap, error, no results)
+WEB_SEARCH_NOTE = "🌐 A web search could tell more, but it isn't available right now."
+# a web search ran, but the answer cited none of its results
+WEB_SEARCH_NOTHING_NOTE = "🌐 Searched the web, but found nothing relevant."
+CHAT_MAX_WEB_LINKS = config.WEB_SEARCH_MAX_RESULTS
 ELLIPSIS = "…"
 
 
@@ -143,22 +150,58 @@ def format_digest_header(
     return f"{title}\nTop {n_stories} {plural}. Reply to any story to ask about it."
 
 
+def web_links(results: Sequence[WebResult], limit: int = CHAT_MAX_WEB_LINKS) -> list[str]:
+    """``<a href="url">domain</a>`` links for web results: http(s) only, one per domain, at most ``limit``.
+
+    The link text is the domain, not the page title: it's short, it says
+    who is speaking (the answer attributes web facts to the site), and a
+    title is attacker-controlled text that could pose as something else.
+    """
+    links: list[str] = []
+    seen: set[str] = set()
+    for result in results:
+        site = domain(result.url) if is_http_url(result.url) else ""
+        if not site or site in seen:
+            continue
+        seen.add(site)
+        links.append(f'<a href="{html.escape(result.url, quote=True)}">{_esc(site)}</a>')
+        if len(links) >= limit:
+            break
+    return links
+
+
+def chat_label(source: str | None, *, with_web: bool = False) -> str | None:
+    """The provenance label for ``source``; "mixed" with web links gets ``MIXED_WEB_LABEL``."""
+    if source == "mixed" and with_web:
+        return MIXED_WEB_LABEL
+    return SOURCE_LABELS.get(source)
+
+
 def format_chat_answer(
     answer: str,
     cited_articles: Sequence[sqlite3.Row],
     *,
     source: str | None = None,
     needs_web_search: bool = False,
+    web_results: Sequence[WebResult] = (),
+    web_found_nothing: bool = False,
     max_chars: int = config.CHAT_MAX_ANSWER_CHARS,
 ) -> str:
-    """A chat answer as Telegram HTML: a provenance label, the escaped answer, a "Sources:" line.
+    """A chat answer as Telegram HTML: a provenance label, the escaped answer, then source links.
 
-    ``source`` ("articles" / "general" / "mixed", from ``ChatReply``) adds
-    a bold label line on top, so the user knows what to trust before reading;
-    ``None`` or an unknown value adds none (callers that don't track
-    provenance). ``needs_web_search`` adds ``WEB_SEARCH_NOTE`` in italics at
-    the end. The label is presentation only: the stored chat history keeps
-    the bare answer, so labels never pile up in later prompts.
+    ``source`` ("articles" / "general" / "web" / "mixed", from ``ChatReply``)
+    adds a bold label line on top, so the user knows what to trust before
+    reading; ``None`` or an unknown value adds none (callers that don't
+    track provenance). "mixed" reads "articles and the web" when web results
+    are linked, else "articles plus general knowledge". ``needs_web_search``
+    means "a web search was needed and didn't happen": it adds
+    ``WEB_SEARCH_NOTE`` in italics at the end (the bot passes
+    ``ChatReply.web_search_unavailable``). ``web_found_nothing`` (a search
+    ran but nothing from it was cited, ``ChatReply.web_search_found_nothing``)
+    adds ``WEB_SEARCH_NOTHING_NOTE`` instead, so the user knows the web was
+    tried. The label is presentation only:
+    the stored chat history keeps the bare answer, so labels never pile up
+    in later prompts.
 
     The answer is plain text from the LLM, so it's escaped like everything
     else and capped at ``max_chars`` (before escaping). Blank-line paragraphs
@@ -166,17 +209,27 @@ def format_chat_answer(
     clean places to cut if the text plus label and links ever passes
     Telegram's limit. Sources are one link per outlet in citation order; no
     line when nothing linkable was cited (e.g. "the articles don't say").
+    ``web_results`` (the cited ones) follow on a "Web:" line, one link per
+    domain.
     """
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", truncate(answer, max_chars)) if p.strip()]
     blocks = [_esc(p) for p in paragraphs]
-    label = SOURCE_LABELS.get(source)
+    web = web_links(web_results)
+    label = chat_label(source, with_web=bool(web))
     if label:
         blocks.insert(0, f"<b>{_esc(label)}</b>")
+    link_lines = []
     links = outlet_links(cited_articles)
     if links:
-        blocks.append("<i>Sources:</i> " + " · ".join(links))
+        link_lines.append("<i>Sources:</i> " + " · ".join(links))
+    if web:
+        link_lines.append("<i>Web:</i> " + " · ".join(web))
+    if link_lines:  # one block: the two lines belong together
+        blocks.append("\n".join(link_lines))
     if needs_web_search:
         blocks.append(f"<i>{_esc(WEB_SEARCH_NOTE)}</i>")
+    elif web_found_nothing:
+        blocks.append(f"<i>{_esc(WEB_SEARCH_NOTHING_NOTE)}</i>")
     return "\n\n".join(blocks)
 
 

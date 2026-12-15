@@ -549,7 +549,7 @@ def test_format_chat_answer_label_is_escaped(monkeypatch):
     assert text.startswith("<b>A &amp; &lt;B&gt;</b>\n\n")
 
 
-@pytest.mark.parametrize("source", [None, "web", ""])
+@pytest.mark.parametrize("source", [None, "unknown", ""])
 def test_format_chat_answer_no_label_without_known_source(source):
     assert format_chat_answer("Answer.", [], source=source) == "Answer."
 
@@ -587,6 +587,154 @@ def test_format_chat_answer_near_limit_with_label_splits_within_telegram_limit()
     assert len(chunks) > 1
     assert chunks[0].startswith(f"<b>{SOURCE_LABELS['mixed']}</b>")
     assert chunks[-1].endswith(f"<i>{WEB_SEARCH_NOTE}</i>")
+    for chunk in chunks:
+        assert len(chunk) <= config.TELEGRAM_MAX_MESSAGE_CHARS
+        assert_balanced(chunk)
+        assert_no_split_entity(chunk)
+
+
+# --- web search: labels, "Web:" links and notes (M5 step 4) -------------------------------
+
+from briefly.bot.format import (  # noqa: E402
+    CHAT_MAX_WEB_LINKS,
+    MIXED_WEB_LABEL,
+    WEB_SEARCH_NOTHING_NOTE,
+    chat_label,
+    web_links,
+)
+from briefly.web.search import WebResult  # noqa: E402
+
+
+def web_result(url, title="Title", content="Text."):
+    return WebResult(url=url, title=title, content=content)
+
+
+def test_web_label_exists():
+    assert SOURCE_LABELS["web"] == "🌐 From the web"
+
+
+@pytest.mark.parametrize(
+    "source, with_web, expected",
+    [
+        ("mixed", True, MIXED_WEB_LABEL),
+        ("mixed", False, SOURCE_LABELS["mixed"]),
+        ("web", True, SOURCE_LABELS["web"]),
+        ("articles", True, SOURCE_LABELS["articles"]),
+        ("general", False, SOURCE_LABELS["general"]),
+        (None, True, None),
+        ("unknown", True, None),
+    ],
+)
+def test_chat_label(source, with_web, expected):
+    assert chat_label(source, with_web=with_web) == expected
+
+
+def test_web_links_link_text_is_the_domain_not_the_title():
+    (link,) = web_links([web_result("https://www.bbc.co.uk/news/1", title="Click <here>")])
+
+    assert link == '<a href="https://www.bbc.co.uk/news/1">bbc.co.uk</a>'
+
+
+def test_web_links_escape_the_url():
+    (link,) = web_links([web_result('https://x.example/?a=1&b="2"<')])
+
+    assert 'href="https://x.example/?a=1&amp;b=&quot;2&quot;&lt;"' in link
+
+
+def test_web_links_one_per_domain_in_order():
+    links = web_links([
+        web_result("https://a.example/1"), web_result("https://www.a.example/2"),
+        web_result("https://b.example/3"),
+    ])
+
+    assert hrefs(" ".join(links)) == ["https://a.example/1", "https://b.example/3"]
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "ftp://x.example/f", "http://[abc/x", "https://", "/rel"])
+def test_web_links_skip_non_http_and_malformed(url):
+    assert web_links([web_result(url), web_result("https://ok.example/")]) == ['<a href="https://ok.example/">ok.example</a>']
+
+
+def test_web_links_respect_limit():
+    results = [web_result(f"https://s{i}.example/") for i in range(10)]
+
+    assert len(web_links(results)) == CHAT_MAX_WEB_LINKS == config.WEB_SEARCH_MAX_RESULTS
+    assert len(web_links(results, limit=2)) == 2
+
+
+def test_web_links_empty():
+    assert web_links([]) == []
+
+
+def test_format_chat_answer_web_line_after_sources_in_one_block():
+    text = format_chat_answer(
+        "Answer.", [article(1, "BBC")], source="mixed", web_results=[web_result("https://one.example/a")],
+    )
+
+    blocks = text.split("\n\n")
+    assert blocks[0] == f"<b>{MIXED_WEB_LABEL}</b>"
+    assert blocks[-1] == (
+        '<i>Sources:</i> <a href="https://bbc.example/1">BBC</a>\n'
+        '<i>Web:</i> <a href="https://one.example/a">one.example</a>'
+    )
+
+
+def test_format_chat_answer_web_only_has_web_line_without_sources_line():
+    text = format_chat_answer("Answer.", [], source="web",
+                              web_results=[web_result("https://one.example/a"), web_result("https://two.example/b")])
+
+    blocks = text.split("\n\n")
+    assert blocks == [
+        f"<b>{SOURCE_LABELS['web']}</b>",
+        "Answer.",
+        '<i>Web:</i> <a href="https://one.example/a">one.example</a> · <a href="https://two.example/b">two.example</a>',
+    ]
+
+
+def test_format_chat_answer_mixed_with_only_unlinkable_web_keeps_general_label():
+    text = format_chat_answer("A.", [], source="mixed", web_results=[web_result("javascript:x")])
+
+    assert text.startswith(f"<b>{SOURCE_LABELS['mixed']}</b>")
+    assert "Web:" not in text
+
+
+def test_format_chat_answer_found_nothing_note():
+    text = format_chat_answer("Answer.", [], source="general", web_found_nothing=True)
+
+    assert text.split("\n\n")[-1] == f"<i>{WEB_SEARCH_NOTHING_NOTE}</i>"
+
+
+def test_format_chat_answer_both_notes_requested_shows_only_unavailable():
+    text = format_chat_answer("Answer.", [], needs_web_search=True, web_found_nothing=True)
+
+    assert WEB_SEARCH_NOTE in text
+    assert WEB_SEARCH_NOTHING_NOTE not in text
+
+
+def test_format_chat_answer_no_notes_by_default():
+    text = format_chat_answer("Answer.", [], source="web", web_results=[web_result("https://a.example/")])
+
+    assert WEB_SEARCH_NOTE not in text and WEB_SEARCH_NOTHING_NOTE not in text
+
+
+def test_web_notes_text():
+    assert WEB_SEARCH_NOTE == "🌐 A web search could tell more, but it isn't available right now."
+    assert WEB_SEARCH_NOTHING_NOTE == "🌐 Searched the web, but found nothing relevant."
+
+
+def test_format_chat_answer_near_limit_with_web_line_splits_within_telegram_limit():
+    answer = "\n\n".join("<x> & " * 50 for _ in range(20))
+    cited = [article(i, f"Outlet {i}") for i in range(1, 8)]
+    web = [web_result(f"https://site{i}.example/{'p' * 200}?q=a&b=c") for i in range(3)]
+    text = format_chat_answer(answer, cited, source="mixed", web_results=web, web_found_nothing=True)
+
+    chunks = split_message(text, config.TELEGRAM_MAX_MESSAGE_CHARS)
+
+    assert len(chunks) > 1
+    assert chunks[0].startswith(f"<b>{MIXED_WEB_LABEL}</b>")
+    assert chunks[-1].endswith(f"<i>{WEB_SEARCH_NOTHING_NOTE}</i>")
+    assert "<i>Web:</i>" in "".join(chunks)
+    assert len(hrefs("".join(chunks))) == config.STORY_MAX_SOURCE_LINKS + 3  # no link lost or cut
     for chunk in chunks:
         assert len(chunk) <= config.TELEGRAM_MAX_MESSAGE_CHARS
         assert_balanced(chunk)

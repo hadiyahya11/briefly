@@ -379,7 +379,7 @@ def test_answer_story_question_opens_its_own_connection_and_answers(db_path, set
 
     monkeypatch.setattr(pipeline, "open_db", spy_open)
     llm = FakeLLM([ChatAnswer(answer="Because.", cited_ids=list(sent.story.article_ids), used_background=False,
-                              source="articles", needs_web_search=False, search_query="")])
+                              source="articles", needs_web_search=False, search_query="", web_cited=[])])
 
     reply = pipeline.answer_story_question(db_path, "QDRANT", llm, sent, "Why?", NOW)
 
@@ -394,7 +394,7 @@ def test_answer_story_question_works_from_a_worker_thread(db_path, setup_conn, m
     sent = mapped_story(db_path, setup_conn)
     monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
     llm = FakeLLM([ChatAnswer(answer="Ok.", cited_ids=[], used_background=False,
-                              source="articles", needs_web_search=False, search_query="")])
+                              source="articles", needs_web_search=False, search_query="", web_cited=[])])
     result = {}
 
     worker = threading.Thread(
@@ -496,3 +496,39 @@ def test_lookup_followup_story_within_window(db_path, setup_conn, monkeypatch):
 
     assert pipeline.lookup_followup_story(db_path, 42, NOW + timedelta(minutes=30)).story.id == sent.story.id
     assert pipeline.lookup_followup_story(db_path, 42, NOW + timedelta(minutes=31)) is None
+
+
+def test_answer_story_question_passes_web_search_and_cap_through(db_path, setup_conn, monkeypatch):
+    from briefly.web.search import DailyCap, WebResult
+
+    sent = mapped_story(db_path, setup_conn)
+    monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
+    queries = []
+    cap = DailyCap(5)
+
+    def web_search(query):
+        queries.append(query)
+        return [WebResult(url="https://one.example/a", title="One", content="Snippet.")]
+
+    llm = FakeLLM([
+        ChatAnswer(answer="First.", cited_ids=[], used_background=False, source="articles",
+                   needs_web_search=True, search_query="launch date", web_cited=[]),
+        ChatAnswer(answer="From the web.", cited_ids=[], used_background=False, source="web",
+                   needs_web_search=False, search_query="", web_cited=[1]),
+    ])
+
+    reply = pipeline.answer_story_question(db_path, None, llm, sent, "When?", NOW, web_search=web_search, web_cap=cap)
+
+    assert queries == ["launch date"]
+    assert cap.used(NOW) == 1
+    assert reply.web_search == "used"
+    assert reply.answer == "From the web."
+
+
+def test_answer_story_question_web_search_off_by_default(db_path, setup_conn, monkeypatch):
+    sent = mapped_story(db_path, setup_conn)
+    monkeypatch.setattr(chat_answer, "hybrid_search", lambda *a, **k: [])
+    llm = FakeLLM([ChatAnswer(answer="First.", cited_ids=[], used_background=False, source="articles",
+                              needs_web_search=True, search_query="q", web_cited=[])])
+
+    assert pipeline.answer_story_question(db_path, None, llm, sent, "When?", NOW).web_search == "disabled"

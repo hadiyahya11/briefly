@@ -132,7 +132,7 @@ def chat_reply(answer="The answer.", cited=(), used_background=False, *, source=
                needs_web_search=False, search_query=""):
     return ChatAnswer(
         answer=answer, cited_ids=list(cited), used_background=used_background,
-        source=source, needs_web_search=needs_web_search, search_query=search_query,
+        source=source, needs_web_search=needs_web_search, search_query=search_query, web_cited=[],
     )
 
 
@@ -1674,3 +1674,237 @@ def test_chat_answer_without_web_search_has_no_note(state, seed_conn, no_search)
     ask(bot, state)
 
     assert WEB_SEARCH_NOTE not in bot.texts()[0]
+
+
+# --- web search in the chat (M5 step 4) --------------------------------------------------------
+
+from briefly.bot.format import MIXED_WEB_LABEL, WEB_SEARCH_NOTHING_NOTE  # noqa: E402
+from briefly.web import search as web_search_module  # noqa: E402
+from briefly.web.search import DailyCap, WebResult  # noqa: E402
+
+WEB_R1 = WebResult(url="https://www.one.example/a", title="One", content="First snippet.")
+WEB_R2 = WebResult(url="https://two.example/b", title="Two", content="Second snippet.")
+
+
+def web_answer(answer="Per one.example, it launched.", cited=(), *, source="web", web_cited=()):
+    return ChatAnswer(
+        answer=answer, cited_ids=list(cited), used_background=False, source=source,
+        needs_web_search=False, search_query="", web_cited=list(web_cited),
+    )
+
+
+class RecordingSearch:
+    def __init__(self, results=(WEB_R1, WEB_R2)):
+        self.results = list(results)
+        self.queries = []
+
+    def __call__(self, query):
+        self.queries.append(query)
+        return self.results
+
+
+def test_chat_web_answer_sends_web_label_and_links(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.web_search = RecordingSearch()
+    state.chat_llm = FakeLLM([
+        chat_reply("Not in the articles.", needs_web_search=True, search_query="launch date"),
+        web_answer(web_cited=[1]),
+    ])
+    bot = StubBot()
+
+    ask(bot, state, "When did it launch?")
+
+    (text,) = bot.texts()
+    assert state.web_search.queries == ["launch date"]
+    assert text == (
+        f"<b>{SOURCE_LABELS['web']}</b>\n\nPer one.example, it launched.\n\n"
+        '<i>Web:</i> <a href="https://www.one.example/a">one.example</a>'
+    )
+    assert WEB_SEARCH_NOTE not in text
+
+
+def test_chat_web_answer_with_articles_gets_mixed_web_label(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    story = pipeline.lookup_story(state.db_path, CHAT, 77).story
+    state.web_search = RecordingSearch()
+    state.chat_llm = FakeLLM([
+        chat_reply("First.", needs_web_search=True),
+        web_answer("Both.", cited=[story.article_ids[0]], source="mixed", web_cited=[2]),
+    ])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    (text,) = bot.texts()
+    assert text.startswith(f"<b>{MIXED_WEB_LABEL}</b>")
+    assert "<i>Sources:</i>" in text
+    assert '<i>Web:</i> <a href="https://two.example/b">two.example</a>' in text
+
+
+def test_chat_web_answer_stores_the_bare_answer(state, seed_conn, no_search):
+    story_id = map_story(state, seed_conn)
+    state.web_search = RecordingSearch()
+    state.chat_llm = FakeLLM([chat_reply("First.", needs_web_search=True), web_answer("Bare web answer.", web_cited=[1])])
+    bot = StubBot()
+
+    ask(bot, state, "Q?")
+
+    answer_id = bot.message_ids(CHAT)[0]
+    assert chat_turns(seed_conn, story_id) == [("user", "Q?", 501), ("assistant", "Bare web answer.", answer_id)]
+
+
+def test_chat_web_found_nothing_note(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.web_search = RecordingSearch()
+    state.chat_llm = FakeLLM([chat_reply("First.", needs_web_search=True),
+                              web_answer("Nothing useful online.", source="general")])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    (text,) = bot.texts()
+    assert text.endswith(f"<i>{WEB_SEARCH_NOTHING_NOTE}</i>")
+    assert WEB_SEARCH_NOTE not in text
+    assert "Web:" not in text
+
+
+def test_chat_web_capped_shows_unavailable_note(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.web_search = RecordingSearch()
+    state.web_cap = DailyCap(0)
+    state.chat_llm = FakeLLM([chat_reply("First.", needs_web_search=True)])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert state.web_search.queries == []
+    assert bot.texts()[0].endswith(f"<i>{WEB_SEARCH_NOTE}</i>")
+
+
+def test_chat_uses_the_shared_web_cap(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.web_search = RecordingSearch()
+    state.chat_llm = FakeLLM([chat_reply("First.", needs_web_search=True), web_answer(web_cited=[1])])
+
+    ask(StubBot(), state)
+
+    assert state.web_cap.used(NOW) == 1
+
+
+def test_chat_general_answer_with_search_disabled_has_no_note(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.web_search = None
+    state.chat_llm = FakeLLM([chat_reply("Generally, X.", source="general")])
+    bot = StubBot()
+
+    ask(bot, state)
+
+    assert bot.texts() == [f"<b>{SOURCE_LABELS['general']}</b>\n\nGenerally, X."]
+
+
+def test_bot_state_default_web_search_is_off_with_a_config_cap(state):
+    assert state.web_search is None
+    assert state.web_search_factory is None
+    assert state.web_cap.limit == config.WEB_SEARCH_MAX_PER_DAY
+
+
+def test_build_application_with_fake_llm_has_no_web_search_factory(tmp_path):
+    state = build(tmp_path / "x.sqlite", with_jobs=False).bot_data[STATE_KEY]
+
+    assert state.web_search_factory is None
+    assert state.web_search is None
+
+
+def test_build_application_with_real_llm_defaults_to_tavily_search(tmp_path):
+    application = app.build_application(
+        TOKEN, allowed_chat_ids=[1], db_path=tmp_path / "x.sqlite", topics=[AI],
+        qdrant_factory=never_called, with_jobs=False,
+    )
+
+    assert application.bot_data[STATE_KEY].web_search_factory is web_search_module.tavily_search
+
+
+def test_build_application_explicit_web_search_factory_is_kept_and_not_called(tmp_path):
+    state = build(tmp_path / "x.sqlite", with_jobs=False, web_search_factory=never_called).bot_data[STATE_KEY]
+
+    assert state.web_search_factory is never_called
+    assert state.web_search is None
+
+
+def test_post_init_creates_the_web_search_from_the_factory(state):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    searcher = RecordingSearch()
+    state.web_search_factory = lambda: searcher
+
+    try:
+        run(app.post_init(lifecycle_app(state, StubBot())))
+        assert state.web_search is searcher
+    finally:
+        spy.real.close()
+
+
+@pytest.mark.parametrize("factory", [None, lambda: None])
+def test_post_init_without_web_search_logs_disabled(state, caplog, factory):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    state.web_search_factory = factory
+
+    try:
+        with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+            run(app.post_init(lifecycle_app(state, StubBot())))
+        assert state.web_search is None
+        assert "web search is disabled" in caplog.text
+    finally:
+        spy.real.close()
+
+
+# --- RedactingFormatter: extra secrets ------------------------------------------------------
+
+TAVILY = "tvly-FAKEKEY-for-tests-0123"
+
+
+def test_redacting_formatter_masks_tavily_key_by_default(monkeypatch):
+    monkeypatch.setattr(config, "TAVILY_API_KEY", TAVILY)
+    formatter = app.RedactingFormatter("%(message)s", TOKEN)
+
+    text = format_record(formatter, f"Authorization: Bearer {TAVILY}; bot{TOKEN}")
+
+    assert TAVILY not in text and TOKEN not in text
+    assert "Bearer <SECRET>" in text and "bot<TOKEN>" in text
+
+
+def test_redacting_formatter_without_tavily_key_leaves_text_alone(monkeypatch):
+    monkeypatch.setattr(config, "TAVILY_API_KEY", None)
+    formatter = app.RedactingFormatter("%(message)s", None)
+
+    assert format_record(formatter, "plain text") == "plain text"
+
+
+def test_redacting_formatter_explicit_extra_secrets_skip_empty_and_none(monkeypatch):
+    monkeypatch.setattr(config, "TAVILY_API_KEY", TAVILY)
+    formatter = app.RedactingFormatter("%(message)s", None, extra_secrets=[None, "", "s3cret"])
+
+    text = format_record(formatter, f"a s3cret b {TAVILY}")
+
+    assert text == f"a <SECRET> b {TAVILY}"  # explicit list replaces the default
+
+
+def test_redacting_formatter_empty_extra_secrets_masks_nothing(monkeypatch):
+    monkeypatch.setattr(config, "TAVILY_API_KEY", TAVILY)
+    formatter = app.RedactingFormatter("%(message)s", None, extra_secrets=[])
+
+    assert format_record(formatter, f"k={TAVILY}") == f"k={TAVILY}"
+
+
+def test_redacting_formatter_masks_extra_secret_in_traceback(monkeypatch):
+    monkeypatch.setattr(config, "TAVILY_API_KEY", TAVILY)
+    formatter = app.RedactingFormatter("%(message)s", None)
+    try:
+        raise RuntimeError(f"key {TAVILY}")
+    except RuntimeError:
+        import sys
+
+        text = format_record(formatter, "failed", sys.exc_info())
+
+    assert "RuntimeError" in text and TAVILY not in text

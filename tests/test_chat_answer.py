@@ -71,7 +71,7 @@ def reply(answer="The answer.", cited=(), used_background=False, *, source="arti
           needs_web_search=False, search_query=""):
     return ChatAnswer(
         answer=answer, cited_ids=list(cited), used_background=used_background,
-        source=source, needs_web_search=needs_web_search, search_query=search_query,
+        source=source, needs_web_search=needs_web_search, search_query=search_query, web_cited=[],
     )
 
 
@@ -438,7 +438,7 @@ def test_answer_question_background_window_uses_now(conn, search):
 # --- ChatAnswer schema: provenance fields -----------------------------------------------
 
 VALID_ANSWER = dict(
-    answer="A.", cited_ids=[], used_background=False, source="articles", needs_web_search=False, search_query="",
+    answer="A.", cited_ids=[], used_background=False, source="articles", needs_web_search=False, search_query="", web_cited=[],
 )
 
 
@@ -453,7 +453,7 @@ def test_chat_answer_provenance_field_is_required(field):
     assert field in str(excinfo.value)
 
 
-@pytest.mark.parametrize("value", ["web", "Articles", "", "both"])
+@pytest.mark.parametrize("value", ["Articles", "", "both"])
 def test_chat_answer_rejects_unknown_source(value):
     with pytest.raises(ValidationError):
         ChatAnswer.model_validate({**VALID_ANSWER, "source": value})
@@ -553,3 +553,626 @@ def test_answer_question_log_has_provenance_but_not_question_or_query(conn, sear
     assert "needs_web_search=True" in line
     assert "zqxquestionmarker" not in caplog.text
     assert "zqxsearchmarker" not in caplog.text
+
+
+# --- web search: two-stage answers (M5 step 4) ---------------------------------------------
+
+from briefly.web.search import DailyCap, WebResult, WebSearchError  # noqa: E402
+
+R1 = WebResult(url="https://one.example/a", title="One", content="First snippet.")
+R2 = WebResult(url="https://two.example/b", title="Two", content="Second snippet.")
+R3 = WebResult(url="https://three.example/c", title="Three", content="Third snippet.")
+
+
+def web_reply(answer="Web answer.", cited=(), *, source="web", web_cited=(), needs_web_search=False,
+              search_query=""):
+    return ChatAnswer(
+        answer=answer, cited_ids=list(cited), used_background=False, source=source,
+        needs_web_search=needs_web_search, search_query=search_query, web_cited=list(web_cited),
+    )
+
+
+def flag_reply(answer="First answer.", search_query="artemis launch date", **kwargs):
+    """A stage-1 answer that asks for a web search."""
+    return reply(answer, needs_web_search=True, search_query=search_query, **kwargs)
+
+
+class FakeSearch:
+    """Stands in for the web search: records queries, returns ``results`` or raises ``error``."""
+
+    def __init__(self, results=(R1, R2), error=None):
+        self.results = list(results)
+        self.error = error
+        self.queries = []
+
+    def __call__(self, query):
+        self.queries.append(query)
+        if self.error is not None:
+            raise self.error
+        return self.results
+
+
+class Ticks:
+    """An injectable monotonic clock returning the given values in turn (then the last one)."""
+
+    def __init__(self, *values):
+        self.values = list(values)
+
+    def __call__(self):
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+
+def ask_web(conn, sent, llm, web_search=None, *, question="Why does it matter?", **kwargs):
+    kwargs.setdefault("clock", Ticks(0.0))
+    return chat.answer_question(
+        conn, "QDRANT", llm, chat_id=CHAT, story=sent, question=question, now=NOW, web_search=web_search, **kwargs,
+    )
+
+
+# --- trigger matrix ---
+
+
+def test_web_flag_triggers_search_and_second_call(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, web)
+
+    assert web.queries == ["artemis launch date"]
+    assert llm.call_count == 2
+    assert result.web_trigger == "flag"
+    assert result.web_search == "used"
+    assert result.answer == "Web answer."
+
+
+def test_web_general_source_triggers_search(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(source="general", search_query="terminal-bench"), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, web)
+
+    assert web.queries == ["terminal-bench"]
+    assert result.web_trigger == "general"
+    assert result.web_search == "used"
+
+
+def test_web_mixed_source_triggers_search(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(cited=[sent.story.article_ids[0]], source="mixed", search_query="q"), web_reply()])
+
+    result = ask_web(conn, sent, llm, web)
+
+    assert result.web_trigger == "general"
+    assert len(web.queries) == 1
+
+
+def test_web_general_with_valid_citation_reconciled_to_mixed_triggers_search(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(cited=[sent.story.article_ids[0]], source="general"), web_reply()])
+
+    assert ask_web(conn, sent, llm, web).web_trigger == "general"
+
+
+def test_web_stage1_web_source_without_citation_counts_as_general(conn, search):
+    """A first answer can't use the web: "web" there is reconciled to "general", which triggers a search."""
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(source="web"), web_reply()])
+
+    assert ask_web(conn, sent, llm, web).web_trigger == "general"
+
+
+def test_web_articles_source_never_searches(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(cited=[sent.story.article_ids[0]], source="articles", search_query="stray")])
+
+    result = ask_web(conn, sent, llm, web)
+
+    assert web.queries == []
+    assert llm.call_count == 1
+    assert result.web_trigger == "none"
+    assert result.web_search == "not-needed"
+    assert result.search_query == ""
+
+
+@pytest.mark.parametrize("source", ["general", "mixed"])
+def test_web_search_on_general_off_does_not_search_general_answers(conn, search, source):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(source=source, search_query="q")])
+
+    result = ask_web(conn, sent, llm, web, search_on_general=False)
+
+    assert web.queries == []
+    assert result.web_trigger == "none"
+    assert result.web_search == "not-needed"
+
+
+def test_web_search_on_general_off_still_honours_the_flag(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply(source="general"), web_reply()])
+
+    assert ask_web(conn, sent, llm, web, search_on_general=False).web_trigger == "flag"
+
+
+def test_web_flag_wins_over_general_trigger(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(source="general"), web_reply()])
+
+    assert ask_web(conn, sent, llm, FakeSearch()).web_trigger == "flag"
+
+
+# --- query ---
+
+
+def test_web_query_is_cleaned_model_query(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply(search_query="  artemis \n launch   date "), web_reply()])
+
+    result = ask_web(conn, sent, llm, web)
+
+    assert web.queries == ["artemis launch date"]
+    assert result.search_query == "artemis launch date"
+
+
+def test_web_query_is_capped(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply(search_query="word " * 100), web_reply()])
+
+    ask_web(conn, sent, llm, web)
+
+    assert len(web.queries[0]) <= config.WEB_SEARCH_MAX_QUERY_CHARS
+
+
+@pytest.mark.parametrize("model_query", ["", "   "])
+def test_web_query_falls_back_to_headline_and_short_question(conn, search, model_query):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply(search_query=model_query), web_reply()])
+
+    result = ask_web(conn, sent, llm, web, question="  Who is he?  ")
+
+    assert web.queries == ["Headline 1 Who is he?"]
+    assert result.search_query == "Headline 1 Who is he?"
+
+
+# --- fallback_query ---
+
+
+def question_of(words, chars):
+    """A question with exactly ``words`` words and ``chars`` characters."""
+    head = " ".join(["a"] * (words - 1)) + " "
+    return head + "b" * (chars - len(head))
+
+
+@pytest.mark.parametrize(
+    "words, chars, headline_first",
+    [
+        (7, 59, True),
+        (7, 60, True),  # under 8 words: short even when long in characters
+        (7, 120, True),
+        (8, 59, True),  # under 60 characters: short even with 8 words
+        (8, 60, False),  # both boundaries reached: self-contained, no headline
+        (12, 100, False),
+    ],
+)
+def test_fallback_query_boundaries(words, chars, headline_first):
+    question = question_of(words, chars)
+    assert (len(question.split()), len(question)) == (words, chars)
+
+    expected = f"Headline {question}" if headline_first else question
+    assert chat.fallback_query("Headline", question) == expected
+
+
+def test_fallback_query_strips_both():
+    assert chat.fallback_query("  H  ", "  why?  ") == "H why?"
+
+
+def test_fallback_query_empty_question_is_headline():
+    assert chat.fallback_query("H", "") == "H"
+
+
+# --- statuses ---
+
+
+def test_web_disabled_without_search_function(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply()])
+
+    result = ask_web(conn, sent, llm, None)
+
+    assert result.web_search == "disabled"
+    assert llm.call_count == 1
+    assert result.answer == "First answer."
+    assert result.web_search_unavailable is True
+
+
+def test_web_capped_skips_search(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply()])
+
+    result = ask_web(conn, sent, llm, web, web_cap=DailyCap(0))
+
+    assert result.web_search == "capped"
+    assert web.queries == []
+    assert llm.call_count == 1
+
+
+def test_web_general_trigger_capped_by_its_sub_limit_while_flag_still_searches(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5, general_limit=1)
+    cap.try_acquire(NOW, general=True)
+
+    general = ask_web(conn, sent, FakeLLM([reply(source="general")]), FakeSearch(), web_cap=cap)
+    flagged = ask_web(conn, sent, FakeLLM([flag_reply(), web_reply()]), FakeSearch(), web_cap=cap)
+
+    assert general.web_search == "capped"
+    assert flagged.web_search == "used"
+
+
+def test_web_general_trigger_takes_a_general_slot(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5, general_limit=3)
+
+    ask_web(conn, sent, FakeLLM([reply(source="general"), web_reply()]), FakeSearch(), web_cap=cap)
+
+    assert cap.used(NOW) == 1 and cap.used(NOW, general=True) == 1
+
+
+def test_web_flag_trigger_takes_a_plain_slot(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5, general_limit=3)
+
+    ask_web(conn, sent, FakeLLM([flag_reply(), web_reply()]), FakeSearch(), web_cap=cap)
+
+    assert cap.used(NOW) == 1 and cap.used(NOW, general=True) == 0
+
+
+@pytest.mark.parametrize("error", [WebSearchError("Tavily returned HTTP 500"), RuntimeError("bug")])
+def test_web_failed_search_keeps_first_answer(conn, search, error):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply()])
+
+    result = ask_web(conn, sent, llm, FakeSearch(error=error))
+
+    assert result.web_search == "failed"
+    assert result.answer == "First answer."
+    assert llm.call_count == 1
+
+
+def test_web_cap_is_taken_before_the_search_so_a_failure_counts(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5)
+
+    ask_web(conn, sent, FakeLLM([flag_reply()]), FakeSearch(error=WebSearchError("down")), web_cap=cap)
+
+    assert cap.used(NOW) == 1
+
+
+@pytest.mark.parametrize("results", [[], [WebResult(url="javascript:alert(1)", title="x", content="y")]])
+def test_web_empty_results(conn, search, results):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply()])
+
+    result = ask_web(conn, sent, llm, FakeSearch(results=results))
+
+    assert result.web_search == "empty"
+    assert llm.call_count == 1
+    assert result.answer == "First answer."
+
+
+def test_web_non_http_results_filtered_before_the_prompt(conn, search):
+    sent = sent_story(conn)
+    bad = WebResult(url="ftp://bad.example/x", title="Bad", content="zqxbadmarker")
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, FakeSearch(results=[bad, R1]))
+
+    assert "zqxbadmarker" not in llm.calls[1].prompt
+    assert result.web_results_used == (R1,)
+
+
+def test_web_skipped_when_first_call_was_slow(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    cap = DailyCap(5)
+    llm = FakeLLM([flag_reply()])
+
+    result = ask_web(conn, sent, llm, web, web_cap=cap, clock=Ticks(100.0, 131.0), skip_after_seconds=30)
+
+    assert result.web_search == "skipped"
+    assert web.queries == []
+    assert cap.used(NOW) == 0
+    assert llm.call_count == 1
+    assert result.web_search_unavailable is True
+
+
+def test_web_not_skipped_at_exactly_the_limit(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply()])
+
+    result = ask_web(conn, sent, llm, FakeSearch(), clock=Ticks(100.0, 130.0), skip_after_seconds=30)
+
+    assert result.web_search == "used"
+
+
+def test_web_skip_default_is_config():
+    import inspect
+
+    params = inspect.signature(chat.answer_question).parameters
+    assert params["skip_after_seconds"].default == config.WEB_SEARCH_SKIP_AFTER_SECONDS == 30
+    assert params["search_on_general"].default is config.WEB_SEARCH_ON_GENERAL_KNOWLEDGE
+
+
+# --- stage 2 ---
+
+
+def test_web_second_prompt_adds_web_section_first_has_none(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    first, second = llm.calls
+    assert "<web>" not in first.prompt
+    assert '<result n="1" site="one.example"' in second.prompt
+    assert '<result n="2" site="two.example"' in second.prompt
+    assert second.system == CHAT_SYSTEM and second.schema is ChatAnswer
+    assert second.prompt.replace(second.prompt[second.prompt.index("<web>"):second.prompt.index("</web>\n\n") + 8], "") \
+        == first.prompt
+    assert result.prompt_chars == len(second.prompt)
+
+
+@pytest.mark.parametrize(
+    "error", [LLMError("Gemini busy"), RuntimeError("unexpected"), ValueError("bad"), web_reply(answer="   ")],
+)
+def test_web_second_call_failure_keeps_first_answer(conn, search, error):
+    sent = sent_story(conn)
+    first_cited = [sent.story.article_ids[0]]
+    llm = FakeLLM([flag_reply(cited=first_cited), error])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.answer == "First answer."
+    assert result.cited_ids == tuple(first_cited)
+    assert result.web_search == "failed"
+    assert result.web_results_used == ()
+    assert result.prompt_chars == len(llm.calls[0].prompt)
+    assert result.source == "articles"
+
+
+def test_web_second_call_invalid_output_keeps_first_answer(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), {"answer": "missing fields"}])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.answer == "First answer."
+    assert result.web_search == "failed"
+
+
+def test_web_second_call_needs_web_search_is_ignored(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([flag_reply(), web_reply(needs_web_search=True, search_query="again", web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, web)
+
+    assert len(web.queries) == 1
+    assert llm.call_count == 2
+    assert result.search_query == "artemis launch date"
+
+
+def test_web_cited_out_of_range_and_duplicates_dropped(conn, search, caplog):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[0, 2, 5, 2, -1, 1])])
+
+    with caplog.at_level(logging.WARNING, logger="briefly.chat.answer"):
+        result = ask_web(conn, sent, llm, FakeSearch(results=[R1, R2]))
+
+    assert result.web_results_used == (R2, R1)  # citation order kept
+    assert "dropped web citations" in caplog.text
+
+
+def test_web_cited_all_invalid_web_source_becomes_general(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(source="web", web_cited=[7])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.web_results_used == ()
+    assert result.source == "general"
+    assert result.web_search == "used"
+
+
+def test_web_stage1_web_cited_is_ignored(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([web_reply(answer="Only articles.", source="articles", web_cited=[1, 2])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.web_results_used == ()
+    assert result.source == "articles"
+
+
+def test_web_stage1_web_cited_with_search_disabled_is_ignored(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([web_reply(answer="Hm.", source="web", web_cited=[1], needs_web_search=True)])
+
+    result = ask_web(conn, sent, llm, None)
+
+    assert result.web_results_used == ()
+    assert result.source == "general"
+
+
+def test_web_second_answer_citations_validated(conn, search):
+    sent = sent_story(conn)
+    story_id = sent.story.article_ids[1]
+    llm = FakeLLM([flag_reply(), web_reply(cited=[story_id, 4242], source="mixed", web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.cited_ids == (story_id,)
+    assert ids(result.cited_articles) == [story_id]
+    assert result.source == "mixed"
+
+
+@pytest.mark.parametrize(
+    "model_source, cited, web_cited, expected",
+    [
+        ("web", [], [1], "web"),
+        ("articles", [], [1], "web"),  # a valid web citation wins
+        ("general", [], [1], "web"),
+        ("articles", [3], [1], "mixed"),
+        ("web", [3], [1], "mixed"),
+        ("web", [], [], "general"),  # "web" without a web citation can't be right
+        ("web", [3], [], "mixed"),  # ...and general with article citations is mixed
+        ("mixed", [], [], "mixed"),
+    ],
+)
+def test_reconcile_source_web_rules(model_source, cited, web_cited, expected):
+    assert chat.reconcile_source(model_source, cited, web_cited=web_cited, story_id=1) == expected
+
+
+def test_web_used_reply_source_and_model(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(source="web", web_cited=[2])], model="second-model")
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.source == "web"
+    assert result.web_results_used == (R2,)
+    assert result.model == "second-model"
+    assert result.needs_web_search is True  # the first answer's flag
+    assert result.web_search_unavailable is False
+
+
+# --- notes: unavailable / found nothing ---
+
+
+def test_web_found_nothing_on_flag_when_nothing_cited(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(source="general", web_cited=[])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.web_search == "used"
+    assert result.web_search_found_nothing is True
+    assert result.web_search_unavailable is False
+
+
+def test_web_found_nothing_not_on_general_trigger(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([reply(source="general"), web_reply(source="general", web_cited=[])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.web_search == "used"
+    assert result.web_search_found_nothing is False
+    assert result.web_search_unavailable is False
+
+
+def test_web_found_nothing_false_when_cited(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[1])])
+
+    assert ask_web(conn, sent, llm, FakeSearch()).web_search_found_nothing is False
+
+
+@pytest.mark.parametrize("status_case", ["disabled", "capped", "failed", "empty"])
+def test_web_general_trigger_without_search_has_no_unavailable_note(conn, search, status_case):
+    sent = sent_story(conn)
+    web = {"disabled": None, "capped": FakeSearch(), "failed": FakeSearch(error=WebSearchError("x")),
+           "empty": FakeSearch(results=[])}[status_case]
+    cap = DailyCap(0) if status_case == "capped" else None
+
+    result = ask_web(conn, sent, FakeLLM([reply(source="general")]), web, web_cap=cap)
+
+    assert result.web_search == status_case
+    assert result.web_search_unavailable is False
+    assert result.web_search_found_nothing is False
+
+
+def test_chat_reply_defaults_are_no_web():
+    result = chat.ChatReply(answer="a", cited_ids=(), cited_articles=(), used_background=False, background_ids=(),
+                            prompt_chars=1, model="m", source="articles", needs_web_search=False, search_query="")
+
+    assert (result.web_search, result.web_results_used, result.web_trigger) == ("not-needed", (), "none")
+    assert not result.web_search_unavailable and not result.web_search_found_nothing
+
+
+# --- logging ---
+
+
+def info_line(caplog):
+    (line,) = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and "answered" in r.getMessage()]
+    return line
+
+
+def test_web_info_line_has_trigger_and_status(conn, search, caplog):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[1])])
+
+    with caplog.at_level(logging.INFO, logger="briefly.chat.answer"):
+        ask_web(conn, sent, llm, FakeSearch())
+
+    line = info_line(caplog)
+    assert "web_trigger=flag" in line
+    assert "web_search=used" in line
+    assert "web cited [1]" in line
+
+
+def test_web_info_line_when_not_needed(conn, search, caplog):
+    sent = sent_story(conn)
+
+    with caplog.at_level(logging.INFO, logger="briefly.chat.answer"):
+        ask_web(conn, sent, FakeLLM([reply()]), FakeSearch())
+
+    line = info_line(caplog)
+    assert "web_trigger=none" in line and "web_search=not-needed" in line
+
+
+SECRET_Q = "zqxquestionmarker"
+SECRET_S = "zqxsearchmarker"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["used", "failed-websearcherror", "failed-other", "empty", "capped", "skipped", "stage2-llm", "stage2-other",
+     "fallback-query"],
+)
+def test_web_logs_never_contain_question_or_query(conn, search, caplog, case):
+    sent = sent_story(conn)
+    query = "" if case == "fallback-query" else f"{SECRET_S} query"
+    second = {
+        "stage2-llm": LLMError("busy"),
+        "stage2-other": RuntimeError(f"bug with {SECRET_Q} {SECRET_S}"),
+    }.get(case, web_reply(web_cited=[1, 9]))
+    error = {
+        "failed-websearcherror": WebSearchError("Tavily returned HTTP 500"),
+        "failed-other": RuntimeError(f"boom {SECRET_S} {SECRET_Q}"),
+    }.get(case)
+    web = FakeSearch(results=[] if case == "empty" else [R1], error=error)
+    kwargs = {}
+    if case == "capped":
+        kwargs["web_cap"] = DailyCap(0)
+    if case == "skipped":
+        kwargs["clock"] = Ticks(0.0, 999.0)
+
+    with caplog.at_level(logging.DEBUG):
+        ask_web(conn, sent, FakeLLM([flag_reply(search_query=query), second]), web,
+                question=f"What about {SECRET_Q}?", **kwargs)
+
+    assert caplog.records  # something was logged
+    assert SECRET_Q not in caplog.text
+    assert SECRET_S not in caplog.text
+    assert "web_trigger=flag" in info_line(caplog)

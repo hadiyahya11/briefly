@@ -87,6 +87,7 @@ from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
 from briefly.index.store import ensure_collection, get_client
 from briefly.llm.client import GeminiClient, LLMClient, LLMError
 from briefly.sources import Topic, load_sources
+from briefly.web.search import DailyCap, WebSearch, tavily_search
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +111,10 @@ TYPING_REFRESH_SECONDS = 4.5  # Telegram shows "typing…" for about 5 s per cha
 class BotState:
     """Everything the handlers and jobs share, stored in ``application.bot_data[STATE_KEY]``.
 
-    ``qdrant``, ``llm`` and ``chat_llm`` are created in ``post_init`` (not at build time),
-    so building the application never opens the Qdrant folder or needs an API
-    key; tests can build it and inspect the handlers offline.
+    ``qdrant``, ``llm``, ``chat_llm`` and ``web_search`` are created in ``post_init`` (not at
+    build time), so building the application never opens the Qdrant folder or needs an API
+    key; tests can build it and inspect the handlers offline. ``web_cap`` is the global daily
+    web search cap (in memory: see ``web.search.DailyCap``).
     """
 
     db_path: Path
@@ -124,6 +126,8 @@ class BotState:
     tz: ZoneInfo
     # None: the chat shares the digest client (tests, offline runs)
     chat_llm_factory: Callable[[], LLMClient] | None = None
+    # None, or a factory returning None: no web search (tests, no TAVILY_API_KEY)
+    web_search_factory: Callable[[], WebSearch | None] | None = None
     qdrant_lock: threading.Lock = field(default_factory=threading.Lock)
     ingest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     digest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -131,6 +135,8 @@ class BotState:
     qdrant: LockedQdrant | None = None  # what the pipeline uses
     llm: LLMClient | None = None  # digests: patient (retries, long budget)
     chat_llm: LLMClient | None = None  # chat answers: a user is waiting, gives up fast
+    web_search: WebSearch | None = None  # chat's web search, None = disabled
+    web_cap: DailyCap = field(default_factory=DailyCap)
     # chat guards, per chat id: when the last question was accepted, and a lock
     # so one chat's questions are answered one at a time
     last_question_at: dict[int, datetime] = field(default_factory=dict)
@@ -506,6 +512,7 @@ async def answer_reply(
             reply = await asyncio.to_thread(
                 pipeline.answer_story_question,
                 state.db_path, state.qdrant, state.chat_llm or state.llm, sent, question, asked_at,
+                web_search=state.web_search, web_cap=state.web_cap,
             )
         except LLMError as exc:
             logger.error("chat %s: story %s: answer failed: %s", chat_id, sent.story.id, exc)
@@ -515,7 +522,9 @@ async def answer_reply(
             typing.cancel()
 
         text = format_chat_answer(
-            reply.answer, reply.cited_articles, source=reply.source, needs_web_search=reply.needs_web_search
+            reply.answer, reply.cited_articles, source=reply.source,
+            needs_web_search=reply.web_search_unavailable, web_results=reply.web_results_used,
+            web_found_nothing=reply.web_search_found_nothing,
         )
         delivered: list = []  # filled part by part, so a failure after part 1 still records part 1
         try:
@@ -631,6 +640,9 @@ async def post_init(application: Application) -> None:
     await asyncio.to_thread(ensure_collection, state.qdrant)
     state.llm = state.llm_factory()
     state.chat_llm = state.chat_llm_factory() if state.chat_llm_factory is not None else state.llm
+    state.web_search = state.web_search_factory() if state.web_search_factory is not None else None
+    if state.web_search is None:
+        logger.info("chat web search is disabled")
     try:  # the "/" menu in Telegram clients; cosmetic, so a failure is only logged
         await application.bot.set_my_commands(
             [
@@ -692,6 +704,7 @@ def build_application(
     topics: list[Topic] | None = None,
     llm_factory: Callable[[], LLMClient] = GeminiClient,
     chat_llm_factory: Callable[[], LLMClient] | None = None,
+    web_search_factory: Callable[[], WebSearch | None] | None = None,
     qdrant_factory: Callable[[], QdrantClient] = lambda: get_client(any_thread=True),
     clock: Callable[[], datetime] = _utc_now,
     with_jobs: bool = True,
@@ -704,6 +717,9 @@ def build_application(
     tests can run handlers with fakes. ``chat_llm_factory`` defaults to
     ``chat_gemini_client``, or to ``llm_factory`` when only that one is given
     (so a test passing a fake LLM never builds a real client).
+    ``web_search_factory`` follows the same rule: it defaults to
+    ``tavily_search`` (None without ``TAVILY_API_KEY``) only with the real
+    LLM, so a test with a fake LLM never searches the web unless it passes one.
     """
     allowed = frozenset(allowed_chat_ids)
     state = BotState(
@@ -712,6 +728,7 @@ def build_application(
         allowed_chat_ids=allowed,
         llm_factory=llm_factory,
         chat_llm_factory=chat_llm_factory or (chat_gemini_client if llm_factory is GeminiClient else llm_factory),
+        web_search_factory=web_search_factory or (tavily_search if llm_factory is GeminiClient else None),
         qdrant_factory=qdrant_factory,
         clock=clock,
         tz=ZoneInfo(config.DIGEST_TIMEZONE),
@@ -772,11 +789,17 @@ class RedactingFormatter(logging.Formatter):
     Telegram API URLs embed the token (``https://api.telegram.org/bot<TOKEN>/getUpdates``),
     and an HTTP error message or traceback can quote the URL. Quieting httpx
     removes the per-request INFO lines; this catches whatever is left.
+
+    ``extra_secrets`` (default: ``TAVILY_API_KEY``) are replaced with
+    ``<SECRET>``. The Tavily key only travels in a request header and our
+    search errors never quote it, so this is hardening, not a known leak.
     """
 
-    def __init__(self, fmt: str, secret: str | None) -> None:
+    def __init__(self, fmt: str, secret: str | None, extra_secrets: Sequence[str | None] | None = None) -> None:
         super().__init__(fmt)
         self._secret = secret
+        extra = (config.TAVILY_API_KEY,) if extra_secrets is None else extra_secrets
+        self._extra = tuple(s for s in extra if s)
 
     def format(self, record: logging.LogRecord) -> str:
         text = super().format(record)
@@ -784,4 +807,6 @@ class RedactingFormatter(logging.Formatter):
             # also the URL-encoded form (the ":" in "123:ABC" can appear as %3A)
             for variant in (self._secret, self._secret.replace(":", "%3A")):
                 text = text.replace(variant, "<TOKEN>")
+        for secret in self._extra:
+            text = text.replace(secret, "<SECRET>")
         return text
