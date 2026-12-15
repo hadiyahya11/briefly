@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from qdrant_client import QdrantClient
 
@@ -279,6 +279,106 @@ def record_chat_exchange(
                 db.save_story_message(
                     conn, chat_id=chat_id, message_id=message_id, story_id=story_id, sent_at=answered_at
                 )
+
+
+# --- users (M6) -------------------------------------------------------------
+
+UserStatus = Literal["seen", "created", "full"]
+
+
+@dataclass(frozen=True)
+class TouchResult:
+    """What ``touch_user`` did: the user was ``seen`` (existed), ``created``, or refused (``full``).
+
+    ``users`` is the number of registered users after the call (for the log line).
+    """
+
+    status: UserStatus
+    users: int
+
+
+def touch_user(
+    db_path: Path, chat_id: int, now: datetime, *, is_admin: bool = False, max_users: int | None = None
+) -> TouchResult:
+    """Register ``chat_id`` or refresh its ``last_seen_at``, in one short transaction. **Commits.**
+
+    ``max_users``: a *new* chat is refused (``full``, nothing written) once
+    that many users exist; None = no cap (admins, allowlist mode). An existing
+    user always passes, even over the cap (e.g. the cap was lowered), and is
+    reactivated (see ``db.upsert_user_seen``).
+
+    The count-then-insert isn't atomic against another *process*, but the bot
+    is the only writer of ``users`` and its access gate handles one update at
+    a time, so the cap can't be overshot by a race.
+    """
+    with open_db(db_path) as conn:
+        with conn:
+            if max_users is not None and db.get_user(conn, chat_id) is None:
+                users = db.count_users(conn)
+                if users >= max_users:
+                    return TouchResult("full", users)
+            created = db.upsert_user_seen(conn, chat_id, now, is_admin=is_admin)
+            users = db.count_users(conn)
+    return TouchResult("created" if created else "seen", users)
+
+
+def get_user(db_path: Path, chat_id: int) -> db.User | None:
+    """The user of ``chat_id`` (None if not registered); the bot resolves their topics with ``BotState.user_topics``."""
+    with open_db(db_path) as conn:
+        return db.get_user(conn, chat_id)
+
+
+def save_user_topics(db_path: Path, chat_id: int, topics: Sequence[str], now: datetime) -> None:
+    """Store a user's topic keys, creating the user if needed (normally the gate already did). **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            if not db.set_user_topics(conn, chat_id, topics):
+                db.upsert_user_seen(conn, chat_id, now)
+                db.set_user_topics(conn, chat_id, topics)
+
+
+def deactivate_user(db_path: Path, chat_id: int) -> bool:
+    """Mark a user unreachable (Telegram said Forbidden: bot blocked, chat deleted). **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            return db.set_user_active(conn, chat_id, False)
+
+
+def list_active_users(db_path: Path) -> list[db.User]:
+    """The users we can still message (``active = 1``), with their topics.
+
+    The digest job picks each topic's recipients from these with
+    ``BotState.user_topics``, the same rule ``/digest`` uses, rather than a
+    second rule in SQL.
+    """
+    with open_db(db_path) as conn:
+        return db.list_users(conn, active_only=True)
+
+
+def init_users(db_path: Path, admin_ids: Sequence[int], now: datetime) -> dict[int, datetime]:
+    """Startup: sync the admins, register the chats of older history, return the active users' last_seen.
+
+    **Commits.** The returned map seeds the access gate's in-memory cache
+    (``BotState.seen``): known, active chats pass without a database write
+    until their ``last_seen_at`` is ``USER_SEEN_UPDATE_MINUTES`` old.
+    Inactive users are left out, so their next message goes to the database
+    and reactivates them.
+
+    The history backfill (``db.register_known_chats``) runs only while the
+    users table is still empty, i.e. once, on the first start with this
+    table: afterwards the table is the truth, and a deleted user must not be
+    resurrected from old messages. (The delete command still has to remove
+    the chat's ``story_messages`` / ``chat_turns``: they're personal data.)
+    """
+    with open_db(db_path) as conn:
+        with conn:
+            first_start = db.count_users(conn) == 0
+            db.sync_admins(conn, admin_ids, now)
+            backfilled = db.register_known_chats(conn) if first_start else 0
+        users = db.list_users(conn)
+    if backfilled:
+        logger.info("registered %d chats from the message history as users", backfilled)
+    return {u.chat_id: u.last_seen_at for u in users if u.active}
 
 
 def init_database(db_path: Path) -> None:

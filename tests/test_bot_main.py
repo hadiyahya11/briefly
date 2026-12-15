@@ -21,7 +21,9 @@ from bot_helpers import TOKEN
 def configured(monkeypatch):
     """A complete fake configuration; tests unset what they need."""
     monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", TOKEN)
+    monkeypatch.setattr(config, "ACCESS_MODE", "allowlist")
     monkeypatch.setattr(config, "ALLOWED_CHAT_IDS", frozenset({42}))
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset({42}))
     monkeypatch.setattr(config, "GEMINI_API_KEY", "fake-gemini-key")
     monkeypatch.setattr(sys, "argv", ["briefly.bot"])
     monkeypatch.setattr(cli, "setup_logging", lambda verbose, token: None)  # leave pytest's logging alone
@@ -73,6 +75,7 @@ def test_missing_token_exits_1(configured, fake_runs, monkeypatch, capsys, argv,
 
 def test_empty_allowlist_exits_1_with_setup_hint(configured, fake_runs, monkeypatch, capsys):
     monkeypatch.setattr(config, "ALLOWED_CHAT_IDS", frozenset())
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset())
 
     with pytest.raises(SystemExit) as exc:
         cli.main()
@@ -99,7 +102,11 @@ def test_missing_gemini_key_exits_1(configured, fake_runs, monkeypatch, capsys, 
 def test_full_config_builds_and_runs_the_bot(configured, fake_runs, capsys):
     cli.main()
 
-    assert fake_runs == [("app", TOKEN, {"allowed_chat_ids": frozenset({42})}), ("run", "APP")]
+    assert fake_runs == [
+        ("app", TOKEN, {"access_mode": "allowlist", "admin_chat_ids": frozenset({42}),
+                        "allowed_chat_ids": frozenset({42})}),
+        ("run", "APP"),
+    ]
     out = capsys.readouterr().out
     assert "1 chat(s)" in out
     assert TOKEN not in out
@@ -116,15 +123,86 @@ def test_allow_any_needs_neither_allowlist_nor_gemini_key(configured, fake_runs,
     assert "Setup mode" in capsys.readouterr().out
 
 
+# --- access modes (M6) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["closed", "", "Open"])
+def test_invalid_access_mode_exits_1(configured, fake_runs, monkeypatch, capsys, mode):
+    """config lowercases ACCESS_MODE; a value that reaches main() unnormalized is refused too."""
+    monkeypatch.setattr(config, "ACCESS_MODE", mode)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    assert "ACCESS_MODE must be one of: open, allowlist" in capsys.readouterr().err
+    assert fake_runs == []
+
+
+def test_open_mode_with_empty_allowlist_and_no_admins_starts(configured, fake_runs, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ACCESS_MODE", "open")
+    monkeypatch.setattr(config, "ALLOWED_CHAT_IDS", frozenset())
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset())
+
+    cli.main()
+
+    assert fake_runs == [
+        ("app", TOKEN, {"access_mode": "open", "admin_chat_ids": frozenset(), "allowed_chat_ids": frozenset()}),
+        ("run", "APP"),
+    ]
+    out = capsys.readouterr().out
+    assert f"open to up to {config.MAX_USERS} users" in out
+    assert "0 admin(s)" in out
+
+
+def test_allowlist_mode_with_only_admins_starts(configured, fake_runs, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ALLOWED_CHAT_IDS", frozenset())
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset({7}))
+
+    cli.main()
+
+    assert fake_runs[0][2]["admin_chat_ids"] == frozenset({7})
+    assert "allowlist: 1 chat(s)" in capsys.readouterr().out
+
+
+def test_allowlist_mode_counts_allowed_and_admin_chats_once(configured, fake_runs, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ALLOWED_CHAT_IDS", frozenset({42, 43}))
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset({42, 7}))
+
+    cli.main()
+
+    assert "allowlist: 3 chat(s), 2 admin(s)" in capsys.readouterr().out
+
+
+def test_open_mode_still_needs_the_gemini_key(configured, fake_runs, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ACCESS_MODE", "open")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", None)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    assert "GEMINI_API_KEY is not set" in capsys.readouterr().err
+
+
+def test_allow_any_skips_the_access_mode_check(configured, fake_runs, monkeypatch):
+    monkeypatch.setattr(config, "ACCESS_MODE", "closed")
+    monkeypatch.setattr(sys, "argv", ["briefly.bot", "--allow-any"])
+
+    cli.main()
+
+    assert fake_runs == [("setup", TOKEN), ("run", "SETUP")]
+
+
 # --- run: failures become exit 1, with the token never printed ---------------------------
 
 
-def test_run_polls_only_messages():
+def test_run_polls_messages_and_button_taps():
     application = FakeApplication(None)
 
     cli.run(application, parser())
 
-    assert application.allowed_updates == ["message"]
+    assert application.allowed_updates == ["message", "callback_query"]
 
 
 def test_run_invalid_token_exits_1_without_printing_token(capsys, caplog):

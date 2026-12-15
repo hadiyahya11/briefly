@@ -6,7 +6,19 @@ for updates (no public URL needed) and its ``JobQueue`` runs
 * ``ingest_job`` every ``INGEST_EVERY_HOURS`` (first run shortly after start
   if ``RUN_INGEST_ON_START``): fetch feeds, then embed new articles;
 * ``digest_job`` every day at ``DIGEST_SEND_TIME`` in ``DIGEST_TIMEZONE``:
-  today's digest of every topic, sent to every allowed chat.
+  today's digest of each topic, built once and sent to every user who chose it.
+
+Users and access (M6)
+---------------------
+Every private chat that uses the bot is a row of the ``users`` table. The
+``access_gate`` (group -1, sees every update) registers a new chat on first
+contact in ``"open"`` mode, up to ``MAX_USERS`` (then it answers
+``BOT_FULL`` once), or only lets ``ALLOWED_CHAT_IDS`` in ``"allowlist"``
+mode; admins (``ADMIN_CHAT_IDS``) always pass. Groups are ignored. ``/start``
+greets the user and shows the topic picker (inline buttons, ``t:<key>``
+callbacks, each toggle saved at once); ``/topics`` reopens it. A user who
+blocks the bot is marked inactive on the next ``Forbidden`` and reactivated
+by their next message.
 
 A digest is sent as a header message and then **one message per story**,
 and each story message id is saved in ``story_messages``, so a reply to a
@@ -37,9 +49,10 @@ blocking would freeze the bot (no replies while an ingest runs), so:
 * **No overlapping runs.** ``ingest_lock`` (an ``asyncio.Lock``): an ingest
   still running when the next one fires is skipped and logged (APScheduler's
   default ``max_instances=1`` would also skip it; the lock makes it explicit
-  and visible). ``digest_lock``: only one digest build/send at a time, so a
-  ``/digest`` during the daily digest waits for it and then re-sends the
-  digest just built instead of paying a second LLM call.
+  and visible). ``digest_lock``: only one digest *build* (find or build,
+  not the sending) at a time, so a ``/digest`` during a build waits for it
+  and then re-sends the digest just built instead of paying a second LLM
+  call, but never waits behind the daily job's send to every user.
 * **Slow handlers don't block the others.** PTB processes updates one at a
   time by default (``concurrent_updates=1``), so a ``/digest`` building for
   minutes (or waiting on ``digest_lock``) would hold up every other update.
@@ -67,19 +80,27 @@ import asyncio
 import html
 import logging
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from qdrant_client import QdrantClient
-from telegram import BotCommand, LinkPreviewOptions, ReplyParameters, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ChatAction, ChatType, ParseMode
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -113,6 +134,17 @@ QUESTION_TOO_LONG = f"That's a long one: please keep questions under {config.CHA
 CHAT_UNAVAILABLE = "I couldn't answer right now, try again in a minute."
 QUEUE_FULL = "I'm still working on your earlier questions; send this one again once they're answered."
 TYPING_REFRESH_SECONDS = 4.5  # Telegram shows "typing…" for about 5 s per chat action
+BOT_FULL = (
+    "Briefly is full right now: it's a small demo with a limited number of users. "
+    "Please try again in a few days."
+)
+OPEN, ALLOWLIST = "open", "allowlist"  # config.ACCESS_MODES
+
+# topic picker: callback data is "t:<topic key>" or "t:done" (Telegram allows 64 bytes)
+TOPIC_CALLBACK_PREFIX = "t:"
+TOPIC_DONE = "done"
+PICKER_TEXT = "Choose the topics for your daily digest (tap to switch one on or off), then tap Done."
+KEEP_ONE_TOPIC = "Keep at least one topic."
 
 
 @dataclass
@@ -127,11 +159,23 @@ class BotState:
 
     db_path: Path
     topics: list[Topic]
-    allowed_chat_ids: frozenset[int]
     llm_factory: Callable[[], LLMClient]
     qdrant_factory: Callable[[], QdrantClient]
     clock: Callable[[], datetime]
     tz: ZoneInfo
+    # access (see ``access_gate``): "open" (anyone, up to max_users) or "allowlist"
+    access_mode: str = OPEN
+    admin_chat_ids: frozenset[int] = frozenset()  # always pass; flagged in the users table
+    allowed_chat_ids: frozenset[int] = frozenset()  # allowlist mode only (admins are allowed too)
+    max_users: int = config.MAX_USERS
+    default_topics: tuple[str, ...] | None = config.DEFAULT_TOPICS  # None = every topic
+    # Access gate cache: active known chat -> when its last_seen_at was last
+    # written. A chat in here passes without touching SQLite until the entry is
+    # USER_SEEN_UPDATE_MINUTES old. Seeded in post_init; a chat that blocks the
+    # bot is dropped, so its next message reaches the database and reactivates it.
+    seen: dict[int, datetime] = field(default_factory=dict)
+    # chats already told BOT_FULL (in memory): told once, then ignored silently
+    turned_away: set[int] = field(default_factory=set)
     # None: the chat shares the digest client (tests, offline runs)
     chat_llm_factory: Callable[[], LLMClient] | None = None
     # None, or a factory returning None: no web search (tests, no TAVILY_API_KEY)
@@ -153,6 +197,29 @@ class BotState:
 
     def topic(self, key: str) -> Topic | None:
         return next((t for t in self.topics if t.key == key.lower()), None)
+
+    def may_use(self, chat_id: int) -> bool:
+        """Open mode: anyone (the cap is checked at registration). Allowlist: allowed chats and admins."""
+        if self.access_mode == ALLOWLIST:
+            return chat_id in self.allowed_chat_ids or chat_id in self.admin_chat_ids
+        return True
+
+    def user_topics(self, user: db.User | None) -> list[Topic]:
+        """The topics ``user`` receives, in catalog order: their choice, else the defaults.
+
+        Keys no longer in the catalog (a topic removed from ``sources.yaml``)
+        are skipped; if nothing is left, the user gets the defaults rather
+        than an empty digest.
+        """
+        chosen = user.topics if user is not None else None
+        if chosen:
+            picked = [t for t in self.topics if t.key in chosen]
+            if picked:
+                return picked
+        if self.default_topics is None:
+            return list(self.topics)
+        # a misconfigured DEFAULT_TOPICS (no catalog key) must not mean "no news"
+        return [t for t in self.topics if t.key in self.default_topics] or list(self.topics)
 
 
 def _state(context: ContextTypes.DEFAULT_TYPE) -> BotState:
@@ -250,47 +317,88 @@ async def deliver_topic(
 ) -> bool:
     """Today's digest of ``topic`` (re-sent if built, else built now) to every chat in ``chat_ids``.
 
-    ``notify_chat`` is the chat that asked (``/digest``): it gets a
-    "Building…" note before the LLM call (edited once if the build is slow,
-    see ``progress_note``) and a short apology if it fails.
-    The daily job passes None and only logs. Returns False if the digest
-    couldn't be built. Callers hold ``state.digest_lock``.
+    Two phases: ``topic_messages`` (find or build, under ``state.digest_lock``)
+    then ``send_topic`` (outside the lock), so a ``/digest`` never waits
+    behind the daily job's long send to every user, only behind a build.
+    Callers must *not* hold ``digest_lock`` (an ``asyncio.Lock`` isn't re-entrant).
+    Returns False if the digest couldn't be built.
     """
-    now = state.clock()
-    day = now.astimezone(state.tz).date()
-    try:
-        digest = await asyncio.to_thread(pipeline.find_today_digest, state.db_path, topic.key, now, state.tz)
-        if digest is None:
-            note = None
-            if notify_chat is not None:
-                note = await bot.send_message(notify_chat, f"Building today's {topic.label} digest…")
-            build = asyncio.ensure_future(asyncio.to_thread(
-                pipeline.build_today_digest, state.db_path, state.qdrant, state.llm, topic, now, state.tz
-            ))
-            if note is not None:
-                await progress_note(bot, note, build, topic.label)
-            digest = await build
-            if digest is not None:
-                logger.info("%s: digest %s built by model %s", topic.key, digest.id, digest.model)
-        messages = await asyncio.to_thread(pipeline.load_digest_messages, state.db_path, digest, topic.label, day)
-    except Exception:
-        logger.exception("%s: digest could not be built", topic.key)
-        if notify_chat is not None:
-            await bot.send_message(
-                notify_chat, f"Couldn't build the {topic.label} digest right now, try again later."
-            )
+    messages = await topic_messages(bot, state, topic, notify_chat=notify_chat)
+    if messages is None:
         return False
+    await send_topic(bot, state, topic, messages, chat_ids)
+    return True
 
+
+async def topic_messages(
+    bot, state: BotState, topic: Topic, *, notify_chat: int | None = None
+) -> list[OutgoingMessage] | None:
+    """Today's messages for ``topic`` (header + stories), building the digest first if needed; None on failure.
+
+    Runs under ``state.digest_lock``: one build at a time, and a second
+    caller for the same topic finds the digest the first one just saved
+    (``build_today_digest`` re-checks too), so it costs one LLM call per
+    topic and day. ``notify_chat`` is the chat that asked (``/digest``): it
+    gets a "Building…" note before the LLM call (edited once if the build is
+    slow, see ``progress_note``) and a short apology if it fails. The daily
+    job passes None and only logs.
+    """
+    async with state.digest_lock:
+        now = state.clock()
+        day = now.astimezone(state.tz).date()
+        try:
+            digest = await asyncio.to_thread(pipeline.find_today_digest, state.db_path, topic.key, now, state.tz)
+            if digest is None:
+                note = None
+                if notify_chat is not None:
+                    note = await bot.send_message(notify_chat, f"Building today's {topic.label} digest…")
+                build = asyncio.ensure_future(asyncio.to_thread(
+                    pipeline.build_today_digest, state.db_path, state.qdrant, state.llm, topic, now, state.tz
+                ))
+                if note is not None:
+                    await progress_note(bot, note, build, topic.label)
+                digest = await build
+                if digest is not None:
+                    logger.info("%s: digest %s built by model %s", topic.key, digest.id, digest.model)
+            return await asyncio.to_thread(pipeline.load_digest_messages, state.db_path, digest, topic.label, day)
+        except Exception:
+            logger.exception("%s: digest could not be built", topic.key)
+            if notify_chat is not None:
+                await bot.send_message(
+                    notify_chat, f"Couldn't build the {topic.label} digest right now, try again later."
+                )
+            return None
+
+
+async def send_topic(
+    bot, state: BotState, topic: Topic, messages: Sequence[OutgoingMessage], chat_ids: Sequence[int]
+) -> None:
+    """Send a topic's messages to each chat in turn (no lock held); one chat failing never stops the others."""
     for chat_id in chat_ids:
         try:
             count = await send_digest_messages(bot, state, chat_id, messages)
+        except Forbidden:
+            # the user blocked the bot (or deleted the chat): stop sending to
+            # them until they write again (the access gate reactivates them)
+            await mark_unreachable(state, chat_id, topic.key)
+            continue
         except Exception:
-            # one chat failing (bot blocked, chat deleted, a DB error while
-            # recording) must not stop the other chats and topics
+            # one chat failing (a network error, a DB error while recording)
+            # must not stop the other chats and topics
             logger.exception("%s: sending the digest to chat %s failed", topic.key, chat_id)
             continue
         logger.info("%s: sent %d messages to chat %s", topic.key, count, chat_id)
-    return True
+
+
+async def mark_unreachable(state: BotState, chat_id: int, topic_key: str) -> None:
+    """Set the user inactive after a ``Forbidden``; a DB failure is only logged (the send already failed)."""
+    state.seen.pop(chat_id, None)  # their next message must reach the DB and reactivate them
+    try:
+        await asyncio.to_thread(pipeline.deactivate_user, state.db_path, chat_id)
+    except Exception:
+        logger.exception("%s: chat %s refused the digest, could not mark the user inactive", topic_key, chat_id)
+        return
+    logger.info("%s: chat %s blocked the bot (Forbidden): user marked inactive", topic_key, chat_id)
 
 
 # --- access control --------------------------------------------------------
@@ -320,7 +428,7 @@ def addressed_command(text: str | None, bot_username: str | None) -> str | None:
 
 
 async def access_gate(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Let allowed chats through; stop everything else (any update type) before other handlers.
+    """Let users through (registering new ones); stop everything else before other handlers.
 
     Registered as a ``TypeHandler(Update, ...)`` in group -1, which runs
     before every other group, so it sees every update (messages, callback
@@ -329,27 +437,108 @@ async def access_gate(update: object, context: ContextTypes.DEFAULT_TYPE) -> Non
     The chat id is checked (the user id when an update has no chat; in a
     private chat both are the same).
 
-    An unknown chat gets an answer only for ``/start`` in a private chat:
-    its chat id, so the owner can add it to ``ALLOWED_CHAT_IDS``. Anything
-    else (groups, other text) is dropped silently, so the bot can't be used
-    to spam a group.
+    * **Private chats only.** Groups and channels are dropped silently, so the
+      bot can't be used to spam a group.
+    * **Open mode:** a known user passes; an unknown chat is registered on
+      first contact (any message or button), unless ``max_users`` users
+      exist: then it's told ``BOT_FULL`` once and ignored. Admins always pass.
+    * **Allowlist mode:** only ``allowed_chat_ids`` and admins pass; an
+      unknown chat gets its chat id on a private ``/start`` (so the owner can
+      add it), and silence otherwise.
+
+    Cheap on purpose (it runs for every update): a chat in ``state.seen``
+    whose entry is under ``USER_SEEN_UPDATE_MINUTES`` old passes with no
+    database access at all; otherwise one short transaction in a worker
+    thread (``pipeline.touch_user``) registers it or refreshes ``last_seen_at``.
+    If that write fails, chats we already trust (cached, admin, allowlisted)
+    still pass, while a new chat in open mode is stopped (fail closed).
+
+    **Fails closed as a whole.** PTB hands an exception raised in group -1
+    to the error handlers and then *carries on* with group 0, so any
+    unexpected error here (a bug, a failed reply) would let the update reach
+    the commands. Every exception other than ``ApplicationHandlerStop`` is
+    therefore logged and turned into one.
     """
     if not isinstance(update, Update):
         raise ApplicationHandlerStop
+    try:
+        await _gate(update, context)
+    except ApplicationHandlerStop:
+        raise
+    except Exception:
+        logger.exception("access gate failed (update %s): update stopped", update.update_id)
+        raise ApplicationHandlerStop from None
+
+
+async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The checks of ``access_gate``: returns to let the update through, raises ``ApplicationHandlerStop`` to stop it."""
+    state = _state(context)
     chat, user = update.effective_chat, update.effective_user
     chat_id = chat.id if chat else (user.id if user else None)
-    if chat_id is not None and chat_id in _state(context).allowed_chat_ids:
+    if chat_id is None:
+        raise ApplicationHandlerStop
+    if chat is not None and chat.type != ChatType.PRIVATE:
+        logger.debug("update from %s chat %s: ignored", chat.type, chat_id)
+        raise ApplicationHandlerStop
+    if not state.may_use(chat_id):
+        await _refuse_unlisted(update, context, chat_id)
+        raise ApplicationHandlerStop
+
+    now = state.clock()
+    last = state.seen.get(chat_id)
+    if last is not None and now - last < timedelta(minutes=config.USER_SEEN_UPDATE_MINUTES):
         return
+    is_admin = chat_id in state.admin_chat_ids
+    trusted = is_admin or state.access_mode == ALLOWLIST or last is not None
+    if not trusted and chat_id in state.turned_away:
+        # already refused while full: no DB work per message from it (until a
+        # restart clears the set, it can't register even if a slot frees up)
+        raise ApplicationHandlerStop
+    try:
+        result = await asyncio.to_thread(
+            pipeline.touch_user, state.db_path, chat_id, now,
+            is_admin=is_admin, max_users=None if trusted else state.max_users,
+        )
+    except Exception:
+        logger.exception("chat %s: could not record the user", chat_id)
+        if trusted:
+            return
+        raise ApplicationHandlerStop
+    if result.status == "full":
+        await _refuse_full(update, state, chat_id, result.users)
+        raise ApplicationHandlerStop
+    if result.status == "created":
+        logger.info("new user registered (chat %s, %d/%d)", chat_id, result.users, state.max_users)
+    state.seen[chat_id] = now
+    state.turned_away.discard(chat_id)
+
+
+async def _refuse_unlisted(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    """Allowlist mode, chat not allowed: its chat id on ``/start``, silence otherwise."""
     logger.info("update from chat %s, not in ALLOWED_CHAT_IDS: ignored", chat_id)
     message = update.effective_message
-    if (
-        chat is not None
-        and chat.type == ChatType.PRIVATE
-        and message is not None
-        and addressed_command(message.text, _bot_username(context)) == "start"
-    ):
-        await message.reply_text(f"This is a private bot. Your chat id is {chat.id}.")
-    raise ApplicationHandlerStop
+    if message is not None and addressed_command(message.text, _bot_username(context)) == "start":
+        try:
+            await message.reply_text(f"This is a private bot. Your chat id is {chat_id}.")
+        except TelegramError:
+            logger.warning("could not send chat %s its chat id", chat_id)
+
+
+async def _refuse_full(update: Update, state: BotState, chat_id: int, users: int) -> None:
+    """Open mode at ``max_users``: tell a new chat once (per process), then ignore it silently."""
+    logger.info("chat %s refused: the bot is full (%d/%d users)", chat_id, users, state.max_users)
+    if chat_id in state.turned_away:
+        return
+    state.turned_away.add(chat_id)
+    message = update.effective_message
+    if update.callback_query is not None:
+        await _answer(update.callback_query, BOT_FULL, alert=True)
+        return
+    try:
+        if message is not None:
+            await message.reply_text(BOT_FULL)
+    except TelegramError:
+        logger.warning("could not tell chat %s that the bot is full", chat_id)
 
 
 # --- commands --------------------------------------------------------------
@@ -361,9 +550,9 @@ def help_text(state: BotState) -> str:
         "<b>Briefly</b> sends a daily digest of the news. Articles about the same story from "
         "several outlets are grouped, summarized once, and annotated with where the sources "
         "agree or differ.\n\n"
-        "/digest: today's digest for every topic\n"
+        "/digest: today's digest for your topics\n"
         f"/digest &lt;topic&gt;: one topic ({html.escape(keys)})\n"
-        "/topics: the topics and how many feeds each has\n"
+        "/topics: choose your topics\n"
         "/sources: the feeds of each topic\n"
         "/help: this message\n\n"
         f"The digest arrives every day at {config.DIGEST_SEND_TIME} ({html.escape(config.DIGEST_TIMEZONE)}). "
@@ -371,18 +560,159 @@ def help_text(state: BotState) -> str:
     )
 
 
+def welcome_text() -> str:
+    """The /start greeting: what Briefly does, before the topic picker."""
+    return (
+        "<b>Welcome to Briefly!</b>\n\n"
+        "Every day I send a digest of the top stories in the topics you choose. Each story is "
+        "compared across several outlets: one summary, plus where the sources agree and where they differ.\n\n"
+        "Reply to any story to ask about it: answers cite their sources and can search the web "
+        "when the articles aren't enough.\n\n"
+        f"The digest arrives every day at {config.DIGEST_SEND_TIME} "
+        f"({html.escape(config.DIGEST_TIMEZONE)}). /help lists the commands."
+    )
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/start and /help: what the bot does and its commands."""
+    """/help: what the bot does and its commands."""
     await update.effective_message.reply_text(help_text(_state(context)), parse_mode=ParseMode.HTML)
 
 
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/start: a short welcome, then the topic picker (a returning user sees their choices ticked).
+
+    The access gate has already registered the user by the time this runs.
+    """
+    await update.effective_message.reply_text(welcome_text(), parse_mode=ParseMode.HTML)
+    await send_topic_picker(update, context)
+
+
 async def topics_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/topics: one line per topic with its key and feed count."""
-    lines = [
-        f"<b>{html.escape(t.label)}</b> (<code>{html.escape(t.key)}</code>): {len(t.feeds)} feeds"
-        for t in _state(context).topics
+    """/topics: the topic picker."""
+    await send_topic_picker(update, context)
+
+
+# --- topic picker ----------------------------------------------------------
+
+
+def topic_keyboard(topics: Sequence[Topic], selected: Sequence[str]) -> InlineKeyboardMarkup:
+    """One toggle button per catalog topic (ticked if selected), then Done."""
+    rows = [
+        [InlineKeyboardButton(
+            f"{'✅' if t.key in selected else '▫️'} {t.label}",
+            callback_data=f"{TOPIC_CALLBACK_PREFIX}{t.key}",
+        )]
+        for t in topics
     ]
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    rows.append([InlineKeyboardButton("Done", callback_data=f"{TOPIC_CALLBACK_PREFIX}{TOPIC_DONE}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def topics_confirmation(topics: Sequence[Topic]) -> str:
+    """The text that replaces the picker after Done (plain text: labels like "AI & Tech" need no escaping)."""
+    labels = ", ".join(t.label for t in topics)
+    return f"You'll get: {labels}. Change anytime with /topics. Send /digest to get today's digest now."
+
+
+def parse_topic_callback(data: str | None, topics: Sequence[Topic]) -> str | None:
+    """``"t:ai"`` -> ``"ai"``, ``"t:done"`` -> ``"done"``; anything else (not a catalog key) -> None.
+
+    Callback data comes back from the client and can be forged, so it's
+    checked against the catalog (exact match) and never used otherwise.
+    """
+    if not data or not data.startswith(TOPIC_CALLBACK_PREFIX):
+        return None
+    value = data[len(TOPIC_CALLBACK_PREFIX):]
+    if value == TOPIC_DONE or any(t.key == value for t in topics):
+        return value
+    return None
+
+
+async def send_topic_picker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send the picker with the user's current topics ticked (the defaults if never chosen)."""
+    state = _state(context)
+    user = await asyncio.to_thread(pipeline.get_user, state.db_path, update.effective_chat.id)
+    selected = [t.key for t in state.user_topics(user)]
+    await update.effective_message.reply_text(PICKER_TEXT, reply_markup=topic_keyboard(state.topics, selected))
+
+
+async def topic_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A tap on the picker: toggle a topic (saved at once) or Done (confirm and close the picker).
+
+    Each toggle is saved immediately rather than kept pending until Done: a
+    restart or a forgotten Done loses nothing, and every picker message
+    (even an old one) shows and edits the same saved state. Done saves
+    nothing: a user who never toggles keeps ``topics`` NULL, so they keep
+    getting the defaults, including topics added to the catalog later.
+    At least one topic always stays selected.
+
+    The query is always answered (else the button spins for a while):
+    first thing when no alert depends on the result (unknown button, Done),
+    in a ``finally`` for toggles, so a DB error still stops the spinner.
+    Answer and edit failures are only logged (``_answer``, ``_edit_picker``).
+    """
+    state = _state(context)
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    choice = parse_topic_callback(query.data, state.topics)
+    if choice is None:
+        await _answer(query)
+        logger.info("chat %s: unknown picker button ignored", chat_id)
+        return
+    if choice == TOPIC_DONE:
+        await _answer(query)
+        user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+        chosen = state.user_topics(user)
+        logger.info("chat %s: topics confirmed (%s)", chat_id, ", ".join(t.key for t in chosen))
+        await _edit_picker(query.edit_message_text(topics_confirmation(chosen)), chat_id)
+        return
+
+    alert, selected = None, None
+    try:
+        user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+        current = [t.key for t in state.user_topics(user)]
+        if choice in current and len(current) == 1:
+            alert = KEEP_ONE_TOPIC
+            return
+        if choice in current:
+            new = [key for key in current if key != choice]
+        else:
+            new = [t.key for t in state.topics if t.key in current or t.key == choice]
+        await asyncio.to_thread(pipeline.save_user_topics, state.db_path, chat_id, new, state.clock())
+        selected = new
+    finally:
+        await _answer(query, alert, alert=alert is not None)
+    await _edit_picker(query.edit_message_reply_markup(reply_markup=topic_keyboard(state.topics, selected)), chat_id)
+
+
+async def _answer(query, text: str | None = None, *, alert: bool = False) -> None:
+    """Answer a callback query; a failure is only logged.
+
+    Telegram refuses answers to queries older than ~15 s ("Query is too old",
+    e.g. taps queued while the bot was restarting). The user's tap was
+    handled anyway, so that must not reach ``on_error`` and its
+    "Something went wrong" reply.
+    """
+    try:
+        await query.answer(text, show_alert=alert)
+    except TelegramError as exc:
+        logger.info("could not answer a button tap: %s", exc)
+
+
+async def _edit_picker(edit, chat_id: int) -> None:
+    """Await an edit of the picker message; a failure (message too old, deleted) is only logged.
+
+    The choice is already saved, so the user loses nothing but the visual update.
+    """
+    try:
+        await edit
+    except TelegramError:
+        logger.warning("chat %s: could not update the topic picker", chat_id, exc_info=True)
+
+
+async def stale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Any other button (e.g. from an older bot version): answer it so the client stops waiting."""
+    await _answer(update.callback_query)
 
 
 async def sources_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -395,7 +725,11 @@ async def sources_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/digest [topic]: send today's digest, building it first if it doesn't exist yet."""
+    """/digest [topic]: today's digest of the user's topics (or of one topic), built first if needed.
+
+    Without an argument: the user's chosen topics, else the defaults, in
+    catalog order. ``/digest <topic>`` works for any catalog topic.
+    """
     state = _state(context)
     chat_id = update.effective_chat.id
     if context.args:
@@ -406,13 +740,13 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
         topics = [topic]
     else:
-        topics = state.topics
+        user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+        topics = state.user_topics(user)
 
-    if state.digest_lock.locked():
+    if state.digest_lock.locked():  # held only while a digest is being found or built
         await update.effective_message.reply_text("A digest is being built right now; yours follows when it's ready.")
-    async with state.digest_lock:
-        for topic in topics:
-            await deliver_topic(context.bot, state, topic, [chat_id], notify_chat=chat_id)
+    for topic in topics:
+        await deliver_topic(context.bot, state, topic, [chat_id], notify_chat=chat_id)
 
 
 def log_text_path(chat_id: int, path: str, story_id: int | None = None) -> None:
@@ -672,22 +1006,55 @@ async def ingest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+def topic_recipients(state: BotState, users: Sequence[db.User], topic: Topic) -> list[int]:
+    """Chat ids of ``users`` who get ``topic``: the same rule as ``/digest`` (``BotState.user_topics``).
+
+    One rule for both paths, so a stale or empty topic list falls back to the
+    defaults here too. ``may_use`` drops users registered in open mode when
+    the bot now runs in allowlist mode.
+    """
+    return [
+        u.chat_id for u in users
+        if state.may_use(u.chat_id) and any(t.key == topic.key for t in state.user_topics(u))
+    ]
+
+
 async def digest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """The daily digest: every topic, built if needed (one LLM call each), sent to every allowed chat.
+    """The daily digest: each topic built if needed (one LLM call each) and sent to the users who chose it.
 
     Topics are handled one after the other (build, then send), so the first
-    topic arrives while the next one is being written.
+    topic arrives while the next one is being written. A topic nobody gets
+    is skipped before the build, so it costs no LLM call. Each digest is
+    built once per topic and day and shared by all its recipients. Users are
+    re-read per topic, so one who blocked the bot during the previous
+    topic's send isn't tried again.
+
+    Sending is sequential, ``TELEGRAM_SEND_INTERVAL_SECONDS`` apart, so the
+    bot stays near 3 messages/s overall, far under Telegram's ~30/s
+    broadcast limit; the cost is time (100 users x ~6 messages x 3 topics is
+    roughly 10-15 minutes). ``digest_lock`` is only held while building, so
+    a ``/digest`` meanwhile isn't held up by the send.
     """
     state = _state(context)
-    chat_ids = sorted(state.allowed_chat_ids)
-    if not chat_ids:
-        logger.warning("digest job: no allowed chats, nothing to send")
-        return
-    if state.digest_lock.locked():
-        logger.info("digest job: waiting for a digest being built by a command")
-    async with state.digest_lock:
-        results = [await deliver_topic(context.bot, state, topic, chat_ids) for topic in state.topics]
-    logger.info("digest job: %d/%d topics sent to %d chats", sum(results), len(results), len(chat_ids))
+    sent, skipped, chats = 0, 0, set()
+    for topic in state.topics:
+        try:
+            users = await asyncio.to_thread(pipeline.list_active_users, state.db_path)
+        except Exception:
+            logger.exception("%s: could not list the digest's recipients", topic.key)
+            continue
+        recipients = topic_recipients(state, users, topic)
+        if not recipients:
+            logger.info("%s: no recipients, digest not built", topic.key)
+            skipped += 1
+            continue
+        if await deliver_topic(context.bot, state, topic, recipients):
+            sent += 1
+            chats.update(recipients)
+    logger.info(
+        "digest job: %d/%d topics sent, %d recipients (%d topics skipped, no recipients)",
+        sent, len(state.topics), len(chats), skipped,
+    )
 
 
 # --- errors and lifecycle --------------------------------------------------
@@ -711,9 +1078,12 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(application: Application) -> None:
-    """Open the shared resources once the event loop runs: DB schema, the Qdrant client, the LLM."""
+    """Open the shared resources once the event loop runs: DB schema and users, the Qdrant client, the LLM."""
     state: BotState = application.bot_data[STATE_KEY]
     await asyncio.to_thread(pipeline.init_database, state.db_path)
+    state.seen = await asyncio.to_thread(
+        pipeline.init_users, state.db_path, sorted(state.admin_chat_ids), state.clock()
+    )
     state.qdrant_client = state.qdrant_factory()
     state.qdrant = LockedQdrant(state.qdrant_client, state.qdrant_lock)
     # create the collection now, once, so two jobs can't race to create it
@@ -726,15 +1096,18 @@ async def post_init(application: Application) -> None:
     try:  # the "/" menu in Telegram clients; cosmetic, so a failure is only logged
         await application.bot.set_my_commands(
             [
-                BotCommand("digest", "Today's digest (all topics, or /digest <topic>)"),
-                BotCommand("topics", "Topics and their feed counts"),
+                BotCommand("digest", "Today's digest of your topics (or /digest <topic>)"),
+                BotCommand("topics", "Choose your topics"),
                 BotCommand("sources", "Feeds per topic"),
                 BotCommand("help", "What this bot does"),
             ]
         )
     except TelegramError:
         logger.warning("could not set the bot's command menu", exc_info=True)
-    logger.info("bot ready: %d topics, %d allowed chats", len(state.topics), len(state.allowed_chat_ids))
+    logger.info(
+        "bot ready: %d topics, %s access, %d active users (max %d), %d admins",
+        len(state.topics), state.access_mode, len(state.seen), state.max_users, len(state.admin_chat_ids),
+    )
 
 
 async def post_shutdown(application: Application) -> None:
@@ -779,7 +1152,11 @@ def chat_gemini_client() -> GeminiClient:
 def build_application(
     token: str,
     *,
-    allowed_chat_ids: Sequence[int] | frozenset[int] | set[int],
+    access_mode: str = OPEN,
+    admin_chat_ids: Iterable[int] = (),
+    allowed_chat_ids: Iterable[int] = (),
+    max_users: int = config.MAX_USERS,
+    default_topics: Sequence[str] | None = config.DEFAULT_TOPICS,
     db_path: Path = config.DB_PATH,
     topics: list[Topic] | None = None,
     llm_factory: Callable[[], LLMClient] = GeminiClient,
@@ -800,12 +1177,25 @@ def build_application(
     ``web_search_factory`` follows the same rule: it defaults to
     ``tavily_search`` (None without ``TAVILY_API_KEY``) only with the real
     LLM, so a test with a fake LLM never searches the web unless it passes one.
+
+    Access: ``access_mode`` is ``"open"`` (anyone, up to ``max_users``) or
+    ``"allowlist"`` (``allowed_chat_ids`` and admins only). The defaults are
+    literals, not the environment's ``config.ACCESS_MODE`` / ``ADMIN_CHAT_IDS``,
+    so a test's result never depends on ``.env``; the CLI passes the config.
+
+    Raises:
+        ValueError: unknown ``access_mode``.
     """
-    allowed = frozenset(allowed_chat_ids)
+    if access_mode not in config.ACCESS_MODES:
+        raise ValueError(f"unknown access mode {access_mode!r}: use one of {', '.join(config.ACCESS_MODES)}")
     state = BotState(
         db_path=db_path,
         topics=topics if topics is not None else load_sources(),
-        allowed_chat_ids=allowed,
+        access_mode=access_mode,
+        admin_chat_ids=frozenset(admin_chat_ids),
+        allowed_chat_ids=frozenset(allowed_chat_ids),
+        max_users=max_users,
+        default_topics=tuple(default_topics) if default_topics is not None else None,
         llm_factory=llm_factory,
         chat_llm_factory=chat_llm_factory or (chat_gemini_client if llm_factory is GeminiClient else llm_factory),
         web_search_factory=web_search_factory or (tavily_search if llm_factory is GeminiClient else None),
@@ -820,8 +1210,11 @@ def build_application(
 
     # group -1 runs first, for every update type: unknown chats are stopped there
     application.add_handler(TypeHandler(Update, access_gate), group=-1)
-    application.add_handler(CommandHandler(["start", "help"], help_command))
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("topics", topics_command))
+    application.add_handler(CallbackQueryHandler(topic_callback, pattern=f"^{TOPIC_CALLBACK_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(stale_callback))
     application.add_handler(CommandHandler("sources", sources_command))
     # block=False: a build can take minutes; other updates keep being handled meanwhile
     application.add_handler(CommandHandler("digest", digest_command, block=False))
@@ -846,7 +1239,8 @@ async def chat_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     chat_id = update.effective_chat.id
     logger.info("setup mode: /start from chat %s", chat_id)
     await update.effective_message.reply_text(
-        f"Your chat id is {chat_id}. Add it to ALLOWED_CHAT_IDS in .env and restart the bot."
+        f"Your chat id is {chat_id}. Add it to ADMIN_CHAT_IDS in .env (and to ALLOWED_CHAT_IDS "
+        "in allowlist mode) and restart the bot."
     )
 
 

@@ -1057,3 +1057,320 @@ def test_get_story_for_message_after_refactor_matches_latest_discussed_story(con
     assert (by_message.message_id, by_turn.message_id) == (7, 900)
     assert (by_message.topic, by_message.digest_id, by_message.digest_created_at) == (
         by_turn.topic, by_turn.digest_id, by_turn.digest_created_at)
+
+
+# --- users (Milestone 6) ---------------------------------------------------------------
+
+T0 = datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc)
+
+
+def user_row(conn, chat_id):
+    return conn.execute("SELECT * FROM users WHERE chat_id = ?", (chat_id,)).fetchone()
+
+
+def test_init_db_creates_users_table(conn):
+    row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+
+    assert row is not None
+
+
+def test_upsert_user_seen_creates_a_user_with_defaults(conn):
+    created = db.upsert_user_seen(conn, 5, T0)
+
+    assert created is True
+    user = db.get_user(conn, 5)
+    assert user == db.User(chat_id=5, created_at=T0, last_seen_at=T0, topics=None, active=True, is_admin=False)
+
+
+def test_upsert_user_seen_existing_user_refreshes_last_seen_only(conn):
+    db.upsert_user_seen(conn, 5, T0)
+    later = T0 + timedelta(hours=3)
+
+    created = db.upsert_user_seen(conn, 5, later)
+
+    assert created is False
+    user = db.get_user(conn, 5)
+    assert (user.created_at, user.last_seen_at) == (T0, later)
+    assert db.count_users(conn) == 1
+
+
+def test_upsert_user_seen_keeps_chosen_topics(conn):
+    db.upsert_user_seen(conn, 5, T0)
+    db.set_user_topics(conn, 5, ["ai"])
+
+    db.upsert_user_seen(conn, 5, T0 + timedelta(minutes=30))
+
+    assert db.get_user(conn, 5).topics == ("ai",)
+
+
+def test_upsert_user_seen_reactivates_an_inactive_user(conn):
+    db.upsert_user_seen(conn, 5, T0)
+    db.set_user_active(conn, 5, False)
+
+    db.upsert_user_seen(conn, 5, T0 + timedelta(hours=1))
+
+    assert db.get_user(conn, 5).active is True
+
+
+def test_upsert_user_seen_stores_the_admin_flag_on_creation(conn):
+    db.upsert_user_seen(conn, 5, T0, is_admin=True)
+
+    assert db.get_user(conn, 5).is_admin is True
+
+
+@pytest.mark.parametrize("before, after", [(False, True), (True, False)])
+def test_upsert_user_seen_overwrites_the_admin_flag(conn, before, after):
+    """The config's admin list is the truth: a removed admin loses the flag on their next visit."""
+    db.upsert_user_seen(conn, 5, T0, is_admin=before)
+
+    db.upsert_user_seen(conn, 5, T0 + timedelta(minutes=1), is_admin=after)
+
+    assert db.get_user(conn, 5).is_admin is after
+
+
+def test_upsert_user_seen_stores_utc(conn):
+    paris = datetime(2026, 12, 15, 9, 0, tzinfo=ZoneInfo("Europe/Paris"))
+
+    db.upsert_user_seen(conn, 5, paris)
+
+    assert user_row(conn, 5)["created_at"] == "2026-12-15T08:00:00+00:00"
+
+
+def test_upsert_user_seen_does_not_commit(tmp_path):
+    path = tmp_path / "t.sqlite"
+    conn = db.connect(path)
+    db.init_db(conn)
+    db.upsert_user_seen(conn, 5, T0)
+    other = db.connect(path)
+    try:
+        assert db.get_user(other, 5) is None
+    finally:
+        other.close()
+        conn.close()
+
+
+def test_get_user_unknown_chat_is_none(conn):
+    assert db.get_user(conn, 999) is None
+
+
+def test_count_users_empty_db(conn):
+    assert db.count_users(conn) == 0
+    assert db.count_users(conn, active_only=True) == 0
+
+
+def test_count_users_active_only_skips_inactive(conn):
+    for chat_id in (1, 2, 3):
+        db.upsert_user_seen(conn, chat_id, T0)
+    db.set_user_active(conn, 2, False)
+
+    assert db.count_users(conn) == 3
+    assert db.count_users(conn, active_only=True) == 2
+
+
+def test_list_users_oldest_registration_first(conn):
+    db.upsert_user_seen(conn, 3, T0 + timedelta(hours=2))
+    db.upsert_user_seen(conn, 1, T0 + timedelta(hours=1))
+    db.upsert_user_seen(conn, 2, T0 + timedelta(hours=1))  # same time as 1: chat id breaks the tie
+
+    assert [u.chat_id for u in db.list_users(conn)] == [1, 2, 3]
+
+
+def test_list_users_active_only(conn):
+    for chat_id in (1, 2, 3):
+        db.upsert_user_seen(conn, chat_id, T0)
+    db.set_user_active(conn, 2, False)
+
+    assert [u.chat_id for u in db.list_users(conn, active_only=True)] == [1, 3]
+    assert [u.chat_id for u in db.list_users(conn)] == [1, 2, 3]
+
+
+def test_list_users_empty_db(conn):
+    assert db.list_users(conn) == []
+
+
+def test_set_user_topics_json_round_trip(conn):
+    db.upsert_user_seen(conn, 5, T0)
+
+    assert db.set_user_topics(conn, 5, ["science", "ai"]) is True
+
+    assert user_row(conn, 5)["topics"] == '["science", "ai"]'
+    assert db.get_user(conn, 5).topics == ("science", "ai")  # order kept
+
+
+def test_set_user_topics_deduplicates_in_order(conn):
+    db.upsert_user_seen(conn, 5, T0)
+
+    db.set_user_topics(conn, 5, ["ai", "science", "ai"])
+
+    assert db.get_user(conn, 5).topics == ("ai", "science")
+
+
+def test_set_user_topics_none_resets_to_null(conn):
+    db.upsert_user_seen(conn, 5, T0)
+    db.set_user_topics(conn, 5, ["ai"])
+
+    db.set_user_topics(conn, 5, None)
+
+    assert user_row(conn, 5)["topics"] is None
+    assert db.get_user(conn, 5).topics is None
+
+
+def test_set_user_topics_empty_list_is_stored_as_empty(conn):
+    db.upsert_user_seen(conn, 5, T0)
+
+    db.set_user_topics(conn, 5, [])
+
+    assert db.get_user(conn, 5).topics == ()
+
+
+def test_set_user_topics_unknown_user_returns_false(conn):
+    assert db.set_user_topics(conn, 999, ["ai"]) is False
+    assert db.count_users(conn) == 0
+
+
+@pytest.mark.parametrize("raw", ["not json", '{"ai": 1}', '"ai"', "42"])
+def test_get_user_unreadable_topics_mean_defaults(conn, raw):
+    """A hand-edited topics column that isn't a JSON list reads as None (the defaults), not a crash."""
+    db.upsert_user_seen(conn, 5, T0)
+    conn.execute("UPDATE users SET topics = ? WHERE chat_id = 5", (raw,))
+
+    assert db.get_user(conn, 5).topics is None
+
+
+def test_get_user_topics_skip_non_string_items(conn):
+    db.upsert_user_seen(conn, 5, T0)
+    conn.execute("UPDATE users SET topics = ? WHERE chat_id = 5", ('["ai", 3, null, "science"]',))
+
+    assert db.get_user(conn, 5).topics == ("ai", "science")
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_set_user_active(conn, active):
+    db.upsert_user_seen(conn, 5, T0)
+
+    assert db.set_user_active(conn, 5, active) is True
+
+    assert db.get_user(conn, 5).active is active
+
+
+def test_set_user_active_unknown_user_returns_false(conn):
+    assert db.set_user_active(conn, 999, False) is False
+
+
+def admins(conn):
+    return sorted(u.chat_id for u in db.list_users(conn) if u.is_admin)
+
+
+def test_sync_admins_creates_missing_admins(conn):
+    db.sync_admins(conn, [7, 8], T0)
+
+    assert admins(conn) == [7, 8]
+    user = db.get_user(conn, 7)
+    assert (user.created_at, user.last_seen_at, user.active, user.topics) == (T0, T0, True, None)
+
+
+def test_sync_admins_flags_an_existing_user_and_keeps_their_data(conn):
+    db.upsert_user_seen(conn, 7, T0)
+    db.set_user_topics(conn, 7, ["ai"])
+
+    db.sync_admins(conn, [7], T0 + timedelta(days=1))
+
+    user = db.get_user(conn, 7)
+    assert user.is_admin is True
+    assert (user.created_at, user.last_seen_at, user.topics) == (T0, T0, ("ai",))
+
+
+def test_sync_admins_clears_the_flag_of_removed_admins(conn):
+    db.sync_admins(conn, [7, 8], T0)
+
+    db.sync_admins(conn, [8], T0)
+
+    assert admins(conn) == [8]
+    assert db.get_user(conn, 7) is not None  # still a user, just not an admin
+
+
+def test_sync_admins_empty_list_clears_every_flag(conn):
+    db.sync_admins(conn, [7], T0)
+
+    db.sync_admins(conn, [], T0)
+
+    assert admins(conn) == []
+
+
+def test_sync_admins_accepts_duplicates_and_generators(conn):
+    db.sync_admins(conn, (x for x in [7, 7, 8]), T0)
+
+    assert admins(conn) == [7, 8]
+    assert db.count_users(conn) == 2
+
+
+def test_sync_admins_leaves_other_users_alone(conn):
+    db.upsert_user_seen(conn, 1, T0)
+
+    db.sync_admins(conn, [7], T0)
+
+    assert db.get_user(conn, 1).is_admin is False
+
+
+def history(conn):
+    """A story to hang story_messages / chat_turns on; return its id."""
+    _, story_id, _ = story_with_message(conn, chat_id=-500, message_id=1)  # a group chat: never a user
+    return story_id
+
+
+def test_register_known_chats_from_story_messages_and_chat_turns(conn):
+    story_id = history(conn)
+    db.save_story_message(conn, chat_id=1, message_id=10, story_id=story_id, sent_at=T0)
+    turn(conn, story_id, chat_id=2, created_at=T0)
+
+    assert db.register_known_chats(conn) == 2
+
+    assert [u.chat_id for u in db.list_users(conn)] == [1, 2]
+
+
+def test_register_known_chats_skips_group_chats(conn):
+    story_id = history(conn)  # chat -500
+    turn(conn, story_id, chat_id=-600)
+    db.save_story_message(conn, chat_id=0, message_id=10, story_id=story_id, sent_at=T0)
+
+    assert db.register_known_chats(conn) == 0
+    assert db.count_users(conn) == 0
+
+
+def test_register_known_chats_uses_first_and_last_dates_across_both_tables(conn):
+    story_id = history(conn)
+    first, middle, last = T0 - timedelta(days=5), T0 - timedelta(days=2), T0
+    db.save_story_message(conn, chat_id=1, message_id=10, story_id=story_id, sent_at=middle)
+    db.save_story_message(conn, chat_id=1, message_id=11, story_id=story_id, sent_at=last)
+    turn(conn, story_id, chat_id=1, created_at=first)
+
+    db.register_known_chats(conn)
+
+    user = db.get_user(conn, 1)
+    assert (user.created_at, user.last_seen_at) == (first, last)
+    assert (user.active, user.is_admin, user.topics) == (True, False, None)
+
+
+def test_register_known_chats_is_idempotent(conn):
+    story_id = history(conn)
+    db.save_story_message(conn, chat_id=1, message_id=10, story_id=story_id, sent_at=T0)
+
+    assert db.register_known_chats(conn) == 1
+    assert db.register_known_chats(conn) == 0
+    assert db.count_users(conn) == 1
+
+
+def test_register_known_chats_leaves_existing_users_untouched(conn):
+    story_id = history(conn)
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_user_topics(conn, 1, ["ai"])
+    db.save_story_message(conn, chat_id=1, message_id=10, story_id=story_id, sent_at=T0 - timedelta(days=3))
+
+    assert db.register_known_chats(conn) == 0
+
+    user = db.get_user(conn, 1)
+    assert (user.created_at, user.topics) == (T0, ("ai",))
+
+
+def test_register_known_chats_empty_history(conn):
+    assert db.register_known_chats(conn) == 0

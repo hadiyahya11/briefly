@@ -532,3 +532,202 @@ def test_answer_story_question_web_search_off_by_default(db_path, setup_conn, mo
                               needs_web_search=True, search_query="q", web_cited=[])])
 
     assert pipeline.answer_story_question(db_path, None, llm, sent, "When?", NOW).web_search == "disabled"
+
+
+# --- users (M6) ----------------------------------------------------------------------
+
+
+def user(db_path, chat_id):
+    return pipeline.get_user(db_path, chat_id)
+
+
+def test_touch_user_creates_a_new_user_under_the_cap(db_path):
+    result = pipeline.touch_user(db_path, 1, NOW, max_users=2)
+
+    assert result == pipeline.TouchResult("created", 1)
+    assert user(db_path, 1).last_seen_at == NOW
+
+
+def test_touch_user_without_cap_always_creates(db_path):
+    for chat_id in (1, 2, 3):
+        pipeline.touch_user(db_path, chat_id, NOW)
+
+    assert pipeline.touch_user(db_path, 4, NOW, max_users=None).status == "created"
+
+
+def test_touch_user_refuses_a_new_chat_at_the_cap_and_writes_nothing(db_path):
+    pipeline.touch_user(db_path, 1, NOW, max_users=2)
+    pipeline.touch_user(db_path, 2, NOW, max_users=2)
+
+    result = pipeline.touch_user(db_path, 3, NOW, max_users=2)
+
+    assert result == pipeline.TouchResult("full", 2)
+    assert user(db_path, 3) is None
+
+
+def test_touch_user_existing_user_passes_over_the_cap(db_path):
+    """E.g. the cap was lowered: users already registered keep using the bot."""
+    for chat_id in (1, 2, 3):
+        pipeline.touch_user(db_path, chat_id, NOW)
+    later = NOW + timedelta(hours=1)
+
+    result = pipeline.touch_user(db_path, 2, later, max_users=1)
+
+    assert result == pipeline.TouchResult("seen", 3)
+    assert user(db_path, 2).last_seen_at == later
+
+
+def test_touch_user_inactive_users_count_against_the_cap(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.deactivate_user(db_path, 1)
+
+    assert pipeline.touch_user(db_path, 2, NOW, max_users=1).status == "full"
+
+
+def test_touch_user_reactivates_an_inactive_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.deactivate_user(db_path, 1)
+
+    result = pipeline.touch_user(db_path, 1, NOW, max_users=1)
+
+    assert result.status == "seen"
+    assert user(db_path, 1).active is True
+
+
+def test_touch_user_sets_the_admin_flag(db_path):
+    pipeline.touch_user(db_path, 1, NOW, is_admin=True)
+
+    assert user(db_path, 1).is_admin is True
+
+
+def test_touch_user_commits(db_path, setup_conn):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    assert db.get_user(setup_conn, 1) is not None
+
+
+def test_get_user_unknown_is_none(db_path):
+    assert pipeline.get_user(db_path, 999) is None
+
+
+def test_list_active_users_skips_inactive(db_path):
+    for chat_id in (1, 2, 3):
+        pipeline.touch_user(db_path, chat_id, NOW)
+    pipeline.deactivate_user(db_path, 2)
+
+    assert [u.chat_id for u in pipeline.list_active_users(db_path)] == [1, 3]
+
+
+def test_list_active_users_carries_topics(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.save_user_topics(db_path, 1, ["science"], NOW)
+
+    (only,) = pipeline.list_active_users(db_path)
+    assert only.topics == ("science",)
+
+
+def test_save_user_topics_updates_an_existing_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    pipeline.save_user_topics(db_path, 1, ["ai", "science"], NOW + timedelta(hours=1))
+
+    saved = user(db_path, 1)
+    assert saved.topics == ("ai", "science")
+    assert saved.last_seen_at == NOW  # not a visit: only the topics change
+
+
+def test_save_user_topics_creates_a_missing_user(db_path):
+    pipeline.save_user_topics(db_path, 5, ["ai"], NOW)
+
+    saved = user(db_path, 5)
+    assert saved.topics == ("ai",)
+    assert saved.created_at == NOW
+
+
+def test_deactivate_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    assert pipeline.deactivate_user(db_path, 1) is True
+
+    assert user(db_path, 1).active is False
+
+
+def test_deactivate_unknown_user_returns_false(db_path):
+    assert pipeline.deactivate_user(db_path, 999) is False
+
+
+def history_chat(setup_conn, chat_id, sent_at=NOW):
+    """Record a story message in ``chat_id`` (M4-era history, before the users table)."""
+    digest_id = seed_digest(setup_conn, created_at=sent_at)
+    story_id = db.get_latest_digest(setup_conn, "ai").stories[0].id
+    with setup_conn:
+        db.save_story_message(setup_conn, chat_id=chat_id, message_id=digest_id, story_id=story_id, sent_at=sent_at)
+
+
+def test_init_users_backfills_history_on_an_empty_table(db_path, setup_conn):
+    earlier = NOW - timedelta(days=2)
+    history_chat(setup_conn, 11, sent_at=earlier)
+
+    seen = pipeline.init_users(db_path, [], NOW)
+
+    assert seen == {11: earlier}
+    assert user(db_path, 11).created_at == earlier
+
+
+def test_init_users_syncs_admins_and_returns_them_as_seen(db_path):
+    seen = pipeline.init_users(db_path, [7], NOW)
+
+    assert seen == {7: NOW}
+    assert user(db_path, 7).is_admin is True
+
+
+def test_init_users_backfills_alongside_admins_on_first_start(db_path, setup_conn):
+    """The admins created on the first start don't count as an existing table: the history is still read."""
+    history_chat(setup_conn, 11)
+
+    pipeline.init_users(db_path, [7], NOW)
+
+    assert {u.chat_id for u in pipeline.list_active_users(db_path)} == {7, 11}
+
+
+def test_init_users_does_not_backfill_once_users_exist(db_path, setup_conn):
+    """A deleted user must not come back from old messages on the next start."""
+    pipeline.touch_user(db_path, 1, NOW)
+    history_chat(setup_conn, 11)
+
+    seen = pipeline.init_users(db_path, [], NOW)
+
+    assert user(db_path, 11) is None
+    assert set(seen) == {1}
+
+
+def test_init_users_second_start_does_not_backfill(db_path, setup_conn):
+    pipeline.init_users(db_path, [7], NOW)
+    history_chat(setup_conn, 11)
+
+    pipeline.init_users(db_path, [7], NOW)
+
+    assert user(db_path, 11) is None
+
+
+def test_init_users_clears_removed_admins(db_path):
+    pipeline.init_users(db_path, [7], NOW)
+
+    pipeline.init_users(db_path, [8], NOW)
+
+    assert user(db_path, 7).is_admin is False
+    assert user(db_path, 8).is_admin is True
+
+
+def test_init_users_leaves_inactive_users_out_of_seen(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.touch_user(db_path, 2, NOW - timedelta(hours=1))
+    pipeline.deactivate_user(db_path, 1)
+
+    assert pipeline.init_users(db_path, [], NOW) == {2: NOW - timedelta(hours=1)}
+
+
+def test_init_users_commits(db_path, setup_conn):
+    pipeline.init_users(db_path, [7], NOW)
+
+    assert db.get_user(setup_conn, 7) is not None

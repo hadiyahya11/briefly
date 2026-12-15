@@ -82,17 +82,24 @@ def seed_clusters(conn, monkeypatch, n_stories=2, topic="ai"):
 
 
 class StubBot:
-    """Records ``send_message`` / ``set_my_commands`` / ``send_chat_action`` / ``edit_message_text``
-    calls; message ids count up from 1000.
+    """Records ``send_message`` / ``set_my_commands`` / ``send_chat_action`` / ``edit_message_text`` /
+    ``answer_callback_query`` / ``edit_message_reply_markup`` calls; message ids count up from 1000.
 
-    ``fail_for`` maps a chat id to an exception raised for every message to it.
+    ``fail_for`` maps a chat id to an exception raised for every message to it
+    (``send_attempts`` still records the chat id of every ``send_message`` call, failed or not).
     ``username`` is left unset unless given (like a bot before ``initialize``).
-    ``edit_error`` / ``action_error``: raised by ``edit_message_text`` / ``send_chat_action``.
+    ``edit_error`` / ``action_error`` / ``answer_error`` / ``markup_error``: raised by
+    ``edit_message_text`` / ``send_chat_action`` / ``answer_callback_query`` / ``edit_message_reply_markup``.
     """
 
     def __init__(self, *, username=None, fail_for=None, set_commands_error=None, edit_error=None,
-                 action_error=None):
+                 action_error=None, answer_error=None, markup_error=None):
         self.sent = []  # (chat_id, text, kwargs)
+        self.send_attempts = []  # chat id of every send_message call, including failed ones
+        self.answers = []  # (callback_query_id, text, show_alert)
+        self.markups = []  # (chat_id, message_id, reply_markup)
+        self.answer_error = answer_error
+        self.markup_error = markup_error
         self.messages = []  # what send_message returned, in order
         self.actions = []  # (chat_id, action)
         self.edits = []  # (text, kwargs)
@@ -106,6 +113,7 @@ class StubBot:
             self.username = username
 
     async def send_message(self, chat_id=None, text=None, **kwargs):
+        self.send_attempts.append(chat_id)
         if chat_id in self._fail_for:
             raise self._fail_for[chat_id]
         message = SimpleNamespace(message_id=next(self._ids), chat_id=chat_id, text=text)
@@ -123,6 +131,18 @@ class StubBot:
         self.edits.append((text, kwargs))
         if self.edit_error is not None:
             raise self.edit_error
+        return True
+
+    async def answer_callback_query(self, callback_query_id=None, text=None, show_alert=None, **kwargs):
+        self.answers.append((callback_query_id, text, show_alert))
+        if self.answer_error is not None:
+            raise self.answer_error
+        return True
+
+    async def edit_message_reply_markup(self, chat_id=None, message_id=None, reply_markup=None, **kwargs):
+        self.markups.append((chat_id, message_id, reply_markup))
+        if self.markup_error is not None:
+            raise self.markup_error
         return True
 
     async def set_my_commands(self, commands, **kwargs):
@@ -152,6 +172,22 @@ def make_update(bot, text="hello", *, chat_id=42, chat_type="private", reply_to=
     if reply_to is not None:
         message["reply_to_message"] = {"message_id": reply_to, "date": 0, "chat": message["chat"], "text": "story"}
     return Update.de_json({"update_id": update_id, "message": message}, bot)
+
+
+def make_callback(bot, data, *, chat_id=42, chat_type="private", update_id=1, message_id=900):
+    """An offline ``Update`` holding a button tap (callback query) with ``data`` on message ``message_id``.
+
+    The message date is non-zero: PTB reads ``date == 0`` as an inaccessible message, which can't be edited.
+    """
+    chat = {"id": chat_id, "type": chat_type, **({"title": "Group"} if chat_type != "private" else {})}
+    query = {
+        "id": f"cb{update_id}",
+        "from": {"id": chat_id if chat_type == "private" else 7, "is_bot": False, "first_name": "Ann"},
+        "chat_instance": "ci",
+        "data": data,
+        "message": {"message_id": message_id, "date": 1, "chat": chat, "text": "picker"},
+    }
+    return Update.de_json({"update_id": update_id, "callback_query": query}, bot)
 
 
 def make_context(bot, state, *, args=None, error=None, job=None):

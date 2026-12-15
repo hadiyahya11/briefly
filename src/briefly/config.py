@@ -160,6 +160,20 @@ WEB_SEARCH_SKIP_AFTER_SECONDS = 30
 # is edited once to say Gemini is busy.
 DIGEST_PROGRESS_NOTE_SECONDS = 20
 
+# Users and access (M6). "open": anyone can use the bot in a private chat and
+# is registered on first contact, up to MAX_USERS (admins don't count against
+# the cap check and always pass). "allowlist": only ALLOWED_CHAT_IDS and the
+# admins (the M4 behaviour). Validated by the bot's CLI, so a typo fails at start.
+ACCESS_MODES = ("open", "allowlist")
+ACCESS_MODE = os.getenv("ACCESS_MODE", "open").strip().lower() or "open"
+MAX_USERS = 100  # registered users (all of them, active or not) before new chats get BOT_FULL
+# Topics a user gets until they pick their own (users.topics is NULL).
+# None = every topic in sources.yaml (config can't read the catalog: sources.py imports config).
+DEFAULT_TOPICS: tuple[str, ...] | None = None
+# The access gate runs on every update; it writes a known user's last_seen_at
+# at most this often (an in-memory timestamp per chat skips the write otherwise).
+USER_SEEN_UPDATE_MINUTES = 10
+
 # clustering evaluation (python -m briefly.eval): LLM-labelled article pairs
 EVAL_DIR = DATA_DIR / "eval"
 EVAL_LABELS_FILE = EVAL_DIR / "labels.jsonl"
@@ -181,4 +195,16 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 # optional: without it the chat never searches the web (logged once at startup)
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY") or None
-ALLOWED_CHAT_IDS = {int(x) for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
+
+
+def _chat_ids(value: str | None) -> frozenset[int]:
+    """``"1, 2"`` -> ``frozenset({1, 2})``; empty or unset -> empty."""
+    return frozenset(int(x) for x in (value or "").split(",") if x.strip())
+
+
+# allowlist mode only: the chats that may use the bot (admins always may)
+ALLOWED_CHAT_IDS = _chat_ids(os.getenv("ALLOWED_CHAT_IDS"))
+# Admins: always pass the gate (even when the bot is full) and are flagged in
+# the users table (for /stats later). Falls back to ALLOWED_CHAT_IDS, so an
+# M4-era .env with only ALLOWED_CHAT_IDS makes the owner admin.
+ADMIN_CHAT_IDS = _chat_ids(os.getenv("ADMIN_CHAT_IDS")) or ALLOWED_CHAT_IDS

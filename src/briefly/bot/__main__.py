@@ -54,7 +54,9 @@ def main() -> None:
     if not token:
         parser.exit(1, "TELEGRAM_BOT_TOKEN is not set: create a bot with @BotFather and add the token to .env\n")
     if not args.allow_any:
-        if not config.ALLOWED_CHAT_IDS:
+        if config.ACCESS_MODE not in config.ACCESS_MODES:
+            parser.exit(1, f"ACCESS_MODE must be one of: {', '.join(config.ACCESS_MODES)}\n")
+        if config.ACCESS_MODE == "allowlist" and not (config.ALLOWED_CHAT_IDS or config.ADMIN_CHAT_IDS):
             parser.exit(1, "ALLOWED_CHAT_IDS is empty: run `python -m briefly.bot --allow-any`, send /start "
                            "to the bot to get your chat id, then add it to .env\n")
         if not config.GEMINI_API_KEY:
@@ -67,8 +69,17 @@ def main() -> None:
         run(build_setup_application(token), parser)
         return
 
-    application = build_application(token, allowed_chat_ids=config.ALLOWED_CHAT_IDS)
-    print(f"Briefly bot running for {len(config.ALLOWED_CHAT_IDS)} chat(s). Ctrl-C to stop.")
+    application = build_application(
+        token,
+        access_mode=config.ACCESS_MODE,
+        admin_chat_ids=config.ADMIN_CHAT_IDS,
+        allowed_chat_ids=config.ALLOWED_CHAT_IDS,
+    )
+    if config.ACCESS_MODE == "allowlist":
+        audience = f"allowlist: {len(config.ALLOWED_CHAT_IDS | config.ADMIN_CHAT_IDS)} chat(s)"
+    else:
+        audience = f"open to up to {config.MAX_USERS} users"
+    print(f"Briefly bot running ({audience}, {len(config.ADMIN_CHAT_IDS)} admin(s)). Ctrl-C to stop.")
     run(application, parser)
 
 
@@ -82,8 +93,9 @@ def run(application: Application, parser: argparse.ArgumentParser) -> None:
     which goes through ``RedactingFormatter``.
     """
     try:
-        # only messages: commands, text and replies (edits, reactions... aren't used)
-        application.run_polling(allowed_updates=[Update.MESSAGE])
+        # messages (commands, text, replies) and button taps (the topic picker);
+        # edits, reactions... aren't used
+        application.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
     except InvalidToken:
         parser.exit(1, "Telegram rejected TELEGRAM_BOT_TOKEN (check .env)\n")
     except RuntimeError as exc:

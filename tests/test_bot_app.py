@@ -15,8 +15,15 @@ from zoneinfo import ZoneInfo
 import pytest
 from telegram import Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import RetryAfter, TelegramError
-from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler, TypeHandler
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    MessageHandler,
+    TypeHandler,
+)
 
 from briefly import config, db
 from briefly.bot import app, pipeline
@@ -34,6 +41,7 @@ from bot_helpers import (
     SCIENCE,
     TOKEN,
     StubBot,
+    make_callback,
     make_context,
     make_update,
     patch_clusters,
@@ -81,6 +89,8 @@ def state(db_path, sleeps):
     s = BotState(
         db_path=db_path,
         topics=[AI, SCIENCE],
+        # allowlist mode: these tests predate open access and check the allowlist behaviour
+        access_mode="allowlist",
         allowed_chat_ids=frozenset({CHAT}),
         llm_factory=fake_digest_llm,
         qdrant_factory=lambda: store.get_client(":memory:", any_thread=True),
@@ -257,17 +267,16 @@ def test_help_command_lists_commands_and_topics(state):
     assert config.DIGEST_SEND_TIME in text
 
 
-def test_topics_command_one_line_per_topic(state):
+def test_topics_command_opens_the_topic_picker(state):
+    """/topics now opens the picker (M6): one button per topic, all ticked by default, then Done."""
     bot = StubBot()
 
     run(app.topics_command(make_update(bot, "/topics"), make_context(bot, state)))
 
     (_, text, kwargs), = bot.sent
-    assert text.split("\n") == [
-        "<b>AI &amp; Tech</b> (<code>ai</code>): 2 feeds",
-        "<b>Science</b> (<code>science</code>): 1 feeds",
-    ]
-    assert kwargs["parse_mode"] == ParseMode.HTML
+    assert text == app.PICKER_TEXT
+    buttons = [(b.text, b.callback_data) for row in kwargs["reply_markup"].inline_keyboard for b in row]
+    assert buttons == [("✅ AI & Tech", "t:ai"), ("✅ Science", "t:science"), ("Done", "t:done")]
 
 
 def test_sources_command_lists_feeds_per_topic(state):
@@ -655,8 +664,14 @@ def test_ingest_job_failure_is_logged_not_raised(state, monkeypatch, caplog):
     assert not state.ingest_lock.locked()
 
 
+def register_users(state, *chat_ids):
+    for chat_id in chat_ids:
+        pipeline.touch_user(state.db_path, chat_id, NOW)
+
+
 def test_digest_job_sends_every_topic_to_every_allowed_chat(state, ai_clusters):
     state.allowed_chat_ids = frozenset({1, 2})
+    register_users(state, 1, 2)  # recipients are users now (no topics chosen: every topic)
     bot = StubBot()
 
     run(app.digest_job(make_context(bot, state)))
@@ -673,6 +688,7 @@ def test_digest_job_sends_every_topic_to_every_allowed_chat(state, ai_clusters):
 
 def test_digest_job_without_allowed_chats_sends_nothing(state, ai_clusters):
     state.allowed_chat_ids = frozenset()
+    register_users(state, 1)  # a user, but not allowed in allowlist mode
     bot = StubBot()
 
     run(app.digest_job(make_context(bot, state)))
@@ -690,6 +706,7 @@ def test_digest_job_one_failing_topic_does_not_stop_the_next(state, seed_conn, m
         return None
 
     monkeypatch.setattr(app.pipeline, "find_today_digest", failing_find)
+    register_users(state, CHAT)
     bot = StubBot()
 
     run(app.digest_job(make_context(bot, state)))
@@ -850,7 +867,8 @@ def test_build_application_digest_handler_is_non_blocking(tmp_path):
     handlers = {cmd: h for h in application.handlers[0] if isinstance(h, CommandHandler) for cmd in h.commands}
     assert handlers["digest"].block is False
     assert handlers["help"].block
-    assert handlers["start"].callback is app.help_command
+    assert handlers["start"].callback is app.start_command
+    assert handlers["help"].callback is app.help_command
 
 
 def test_build_application_unknown_command_handler_comes_last(tmp_path):
@@ -2332,3 +2350,846 @@ def test_answer_reply_needs_a_story_or_a_resolver(state):
     with pytest.raises(ValueError):
         run(app.answer_reply(make_update(bot, "Why?"), make_context(bot, state), None))
     assert bot.sent == []
+
+
+# --- users and open access (M6 step 1) ----------------------------------------------------------
+
+ADMIN = 7
+NEWCOMER = 99
+
+
+@pytest.fixture
+def open_state(state):
+    """The shared state in open mode: anyone may register, up to 3 users; chat 7 is an admin."""
+    state.access_mode = "open"
+    state.allowed_chat_ids = frozenset()
+    state.admin_chat_ids = frozenset({ADMIN})
+    state.max_users = 3
+    return state
+
+
+@pytest.fixture
+def touches(monkeypatch):
+    """Chat ids passed to ``pipeline.touch_user`` by the gate (the real function still runs)."""
+    calls = []
+    real = pipeline.touch_user
+
+    def spy(db_path, chat_id, *args, **kwargs):
+        calls.append(chat_id)
+        return real(db_path, chat_id, *args, **kwargs)
+
+    monkeypatch.setattr(app.pipeline, "touch_user", spy)
+    return calls
+
+
+@pytest.fixture
+def broken_db(monkeypatch):
+    """``touch_user`` fails as if the database were locked."""
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app.pipeline, "touch_user", fail)
+
+
+def passes(state, update, bot):
+    """True if the gate lets ``update`` through, False if it stops it."""
+    try:
+        run(app.access_gate(update, make_context(bot, state)))
+    except ApplicationHandlerStop:
+        return False
+    return True
+
+
+def user_of(state, chat_id):
+    return pipeline.get_user(state.db_path, chat_id)
+
+
+def buttons(markup):
+    return [(b.text, b.callback_data) for row in markup.inline_keyboard for b in row]
+
+
+def ticked(markup):
+    """Topic keys whose button is ticked."""
+    return [b.callback_data[2:] for row in markup.inline_keyboard for b in row if b.text.startswith("✅")]
+
+
+def make_user(chat_id, topics=None):
+    return db.User(chat_id=chat_id, created_at=NOW, last_seen_at=NOW, topics=topics, active=True, is_admin=False)
+
+
+# access_gate, open mode
+
+
+def test_open_gate_registers_a_new_private_chat(open_state):
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "hello", chat_id=NEWCOMER), bot)
+
+    assert user_of(open_state, NEWCOMER) is not None
+    assert open_state.seen[NEWCOMER] == NOW
+    assert bot.sent == []
+
+
+def test_open_gate_new_chat_via_a_button_is_registered(open_state):
+    bot = StubBot()
+
+    assert passes(open_state, make_callback(bot, "t:ai", chat_id=NEWCOMER), bot)
+
+    assert user_of(open_state, NEWCOMER) is not None
+
+
+def test_open_gate_full_sends_bot_full_once_then_stops_silently_without_db(open_state, touches):
+    register_users(open_state, 1, 2, 3)
+    touches.clear()
+    bot = StubBot()
+
+    assert not passes(open_state, make_update(bot, "/start", chat_id=NEWCOMER), bot)
+    assert not passes(open_state, make_update(bot, "/start", chat_id=NEWCOMER, update_id=2), bot)
+
+    assert bot.texts() == [app.BOT_FULL]
+    assert bot.sent[0][0] == NEWCOMER
+    assert touches == [NEWCOMER]  # the second message never reached the database
+    assert NEWCOMER in open_state.turned_away
+    assert user_of(open_state, NEWCOMER) is None
+
+
+def test_open_gate_admin_passes_when_full(open_state):
+    register_users(open_state, 1, 2, 3)
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "/start", chat_id=ADMIN), bot)
+
+    assert user_of(open_state, ADMIN).is_admin is True
+    assert bot.sent == []
+
+
+def test_open_gate_existing_user_passes_when_full(open_state):
+    register_users(open_state, 1, 2, 3)  # not in seen: the gate checks the database
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "hello", chat_id=2), bot)
+
+
+def test_open_gate_full_callback_gets_an_alert_once(open_state):
+    register_users(open_state, 1, 2, 3)
+    bot = StubBot()
+
+    assert not passes(open_state, make_callback(bot, "t:ai", chat_id=NEWCOMER), bot)
+    assert not passes(open_state, make_callback(bot, "t:ai", chat_id=NEWCOMER, update_id=2), bot)
+
+    assert bot.answers == [("cb1", app.BOT_FULL, True)]
+    assert bot.sent == []
+
+
+@pytest.mark.parametrize("chat_type", ["group", "supergroup", "channel"])
+def test_open_gate_drops_group_and_channel_messages_silently(open_state, touches, chat_type):
+    bot = StubBot()
+
+    assert not passes(open_state, make_update(bot, "/start", chat_id=-100, chat_type=chat_type), bot)
+
+    assert bot.sent == []
+    assert touches == []
+
+
+@pytest.mark.parametrize("chat_type", ["group", "supergroup"])
+def test_open_gate_drops_group_callbacks_silently(open_state, touches, chat_type):
+    bot = StubBot()
+
+    assert not passes(open_state, make_callback(bot, "t:ai", chat_id=-100, chat_type=chat_type), bot)
+
+    assert bot.answers == [] and bot.sent == []
+    assert touches == []
+
+
+@pytest.mark.parametrize("minutes_ago", [0, 1, config.USER_SEEN_UPDATE_MINUTES - 1])
+def test_open_gate_recently_seen_chat_skips_the_database(open_state, touches, minutes_ago):
+    open_state.seen[5] = NOW - timedelta(minutes=minutes_ago)
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "hello", chat_id=5), bot)
+
+    assert touches == []
+    assert user_of(open_state, 5) is None  # cache only: nothing written
+
+
+@pytest.mark.parametrize("minutes_ago", [config.USER_SEEN_UPDATE_MINUTES, 60 * 24])
+def test_open_gate_writes_last_seen_once_the_cache_entry_is_old(open_state, touches, minutes_ago):
+    register_users(open_state, 5)
+    touches.clear()
+    open_state.seen[5] = NOW - timedelta(minutes=minutes_ago)
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "hello", chat_id=5), bot)
+
+    assert touches == [5]
+    assert open_state.seen[5] == NOW
+
+
+def test_open_gate_cached_chat_passes_the_cap(open_state):
+    """A cached chat is trusted: its database write has no cap, even if the table filled up."""
+    register_users(open_state, 1, 2, 3)
+    open_state.seen[5] = NOW - timedelta(hours=1)
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "hello", chat_id=5), bot)
+
+
+def test_open_gate_db_error_lets_an_admin_through(open_state, broken_db, caplog):
+    bot = StubBot()
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        assert passes(open_state, make_update(bot, "hello", chat_id=ADMIN), bot)
+    assert "could not record the user" in caplog.text
+
+
+def test_open_gate_db_error_lets_a_cached_chat_through(open_state, broken_db):
+    open_state.seen[5] = NOW - timedelta(hours=1)
+    bot = StubBot()
+
+    assert passes(open_state, make_update(bot, "hello", chat_id=5), bot)
+
+
+def test_allowlist_gate_db_error_lets_an_allowed_chat_through(state, broken_db):
+    bot = StubBot()
+
+    assert passes(state, make_update(bot, "hello", chat_id=CHAT), bot)
+
+
+def test_open_gate_db_error_stops_a_new_chat_silently(open_state, broken_db):
+    bot = StubBot()
+
+    assert not passes(open_state, make_update(bot, "hello", chat_id=NEWCOMER), bot)
+
+    assert bot.sent == []
+    assert NEWCOMER not in open_state.seen
+
+
+def test_gate_turns_an_unexpected_error_into_a_stop(state, caplog):
+    bot = StubBot(fail_for={NEWCOMER: RuntimeError("boom")})  # not a TelegramError: _refuse_unlisted lets it out
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"), pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate(make_update(bot, "/start", chat_id=NEWCOMER), make_context(bot, state)))
+    assert "access gate failed" in caplog.text
+
+
+def gated_application(state):
+    """A real Application with the gate in group -1 and a spy in group 0; returns (application, ran)."""
+    application = Application.builder().token(TOKEN).build()
+    application.bot_data[STATE_KEY] = state
+    ran = []
+
+    async def spy(update, context):
+        ran.append(update.update_id)
+
+    application.add_handler(TypeHandler(Update, app.access_gate), group=-1)
+    application.add_handler(TypeHandler(Update, spy), group=0)
+    # process_update refuses an uninitialized application, and initialize() would call Telegram
+    application._initialized = True
+    return application, ran
+
+
+def test_gate_error_never_reaches_group_0(state):
+    application, ran = gated_application(state)
+    bot = StubBot(fail_for={NEWCOMER: RuntimeError("boom")})
+
+    run(application.process_update(make_update(bot, "/start", chat_id=NEWCOMER)))
+
+    assert ran == []
+
+
+def test_gated_application_lets_an_allowed_chat_reach_group_0(state):
+    """Control for the test above: the same wiring does run group 0 for a chat that passes."""
+    application, ran = gated_application(state)
+
+    run(application.process_update(make_update(StubBot(), "/start", chat_id=CHAT, update_id=3)))
+
+    assert ran == [3]
+
+
+def test_open_gate_non_update_object_is_stopped(open_state, touches):
+    with pytest.raises(ApplicationHandlerStop):
+        run(app.access_gate("not an update", make_context(StubBot(), open_state)))
+    assert touches == []
+
+
+# access_gate, allowlist mode
+
+
+def test_allowlist_gate_registers_allowed_chats_as_users(state):
+    bot = StubBot()
+
+    assert passes(state, make_update(bot, "hello", chat_id=CHAT), bot)
+
+    assert user_of(state, CHAT) is not None
+    assert user_of(state, CHAT).is_admin is False
+
+
+def test_allowlist_gate_admin_passes_and_is_flagged(state):
+    state.admin_chat_ids = frozenset({ADMIN})
+    bot = StubBot()
+
+    assert passes(state, make_update(bot, "hello", chat_id=ADMIN), bot)
+
+    assert user_of(state, ADMIN).is_admin is True
+
+
+def test_allowlist_gate_ignores_the_user_cap(state):
+    state.max_users = 0
+    bot = StubBot()
+
+    assert passes(state, make_update(bot, "hello", chat_id=CHAT), bot)
+
+
+def test_allowlist_gate_does_not_register_unlisted_chats(state, touches):
+    bot = StubBot()
+
+    assert not passes(state, make_update(bot, "/start", chat_id=NEWCOMER), bot)
+
+    assert touches == []
+    assert user_of(state, NEWCOMER) is None
+    assert bot.texts() == [f"This is a private bot. Your chat id is {NEWCOMER}."]
+
+
+# /start and /topics
+
+
+def test_start_sends_the_welcome_then_the_picker(open_state):
+    bot = StubBot()
+
+    run(app.start_command(make_update(bot, "/start"), make_context(bot, open_state)))
+
+    (welcome, welcome_kwargs), (picker, picker_kwargs) = [(t, kw) for _, t, kw in bot.sent]
+    assert welcome == app.welcome_text()
+    assert welcome_kwargs["parse_mode"] == ParseMode.HTML
+    assert picker == app.PICKER_TEXT
+    assert buttons(picker_kwargs["reply_markup"]) == [
+        ("✅ AI & Tech", "t:ai"), ("✅ Science", "t:science"), ("Done", "t:done"),
+    ]
+
+
+def test_start_picker_ticks_the_configured_defaults(open_state):
+    open_state.default_topics = ("science",)
+    bot = StubBot()
+
+    run(app.start_command(make_update(bot, "/start"), make_context(bot, open_state)))
+
+    assert buttons(bot.sent[1][2]["reply_markup"])[:2] == [("▫️ AI & Tech", "t:ai"), ("✅ Science", "t:science")]
+
+
+def test_start_returning_user_sees_their_ticks(open_state):
+    pipeline.save_user_topics(open_state.db_path, CHAT, ["science"], NOW)
+    bot = StubBot()
+
+    run(app.start_command(make_update(bot, "/start"), make_context(bot, open_state)))
+
+    assert ticked(bot.sent[1][2]["reply_markup"]) == ["science"]
+
+
+def test_topics_command_shows_the_users_choice(open_state):
+    pipeline.save_user_topics(open_state.db_path, CHAT, ["ai"], NOW)
+    bot = StubBot()
+
+    run(app.topics_command(make_update(bot, "/topics"), make_context(bot, open_state)))
+
+    ((_, text, kwargs),) = bot.sent
+    assert text == app.PICKER_TEXT
+    assert ticked(kwargs["reply_markup"]) == ["ai"]
+
+
+# topic_callback
+
+
+def tap(state, bot, data, **kwargs):
+    return run(app.topic_callback(make_callback(bot, data, **kwargs), make_context(bot, state)))
+
+
+def saved_topics(state, chat_id=CHAT):
+    return user_of(state, chat_id).topics
+
+
+def test_topic_toggle_off_saves_and_edits_the_keyboard(open_state):
+    register_users(open_state, CHAT)
+    bot = StubBot()
+
+    tap(open_state, bot, "t:ai")
+
+    assert saved_topics(open_state) == ("science",)
+    assert bot.answers == [("cb1", None, False)]
+    ((chat_id, message_id, markup),) = bot.markups
+    assert (chat_id, message_id) == (CHAT, 900)
+    assert buttons(markup) == [("▫️ AI & Tech", "t:ai"), ("✅ Science", "t:science"), ("Done", "t:done")]
+
+
+def test_topic_toggle_on_saves_in_catalog_order(open_state):
+    pipeline.save_user_topics(open_state.db_path, CHAT, ["science"], NOW)
+    bot = StubBot()
+
+    tap(open_state, bot, "t:ai")
+
+    assert saved_topics(open_state) == ("ai", "science")
+    assert ticked(bot.markups[0][2]) == ["ai", "science"]
+
+
+def test_topic_toggles_accumulate(open_state):
+    register_users(open_state, CHAT)
+    bot = StubBot()
+
+    tap(open_state, bot, "t:ai")
+    tap(open_state, bot, "t:ai")
+
+    assert saved_topics(open_state) == ("ai", "science")
+
+
+def test_topic_toggle_creates_a_missing_user(open_state):
+    """Normally the gate registered the chat already; the save still works if it didn't."""
+    bot = StubBot()
+
+    tap(open_state, bot, "t:science")
+
+    assert saved_topics(open_state) == ("ai",)
+
+
+def test_topic_last_one_cannot_be_removed(open_state):
+    pipeline.save_user_topics(open_state.db_path, CHAT, ["science"], NOW)
+    bot = StubBot()
+
+    tap(open_state, bot, "t:science")
+
+    assert bot.answers == [("cb1", app.KEEP_ONE_TOPIC, True)]
+    assert saved_topics(open_state) == ("science",)
+    assert bot.markups == []
+
+
+def test_topic_last_default_cannot_be_removed_and_nothing_is_saved(open_state):
+    open_state.default_topics = ("ai",)
+    register_users(open_state, CHAT)
+    bot = StubBot()
+
+    tap(open_state, bot, "t:ai")
+
+    assert bot.answers == [("cb1", app.KEEP_ONE_TOPIC, True)]
+    assert saved_topics(open_state) is None
+
+
+@pytest.mark.parametrize("data", ["t:../x", "t:", "x:ai", "t:sports", "t:AI", "t:ai ", "t:done:x", ""])
+def test_topic_forged_data_is_answered_silently_and_saves_nothing(open_state, data):
+    register_users(open_state, CHAT)
+    bot = StubBot()
+
+    tap(open_state, bot, data)
+
+    assert bot.answers == [("cb1", None, False)]
+    assert saved_topics(open_state) is None
+    assert bot.markups == [] and bot.edits == [] and bot.sent == []
+
+
+def test_topic_done_answers_first_then_confirms_without_saving(open_state, monkeypatch):
+    register_users(open_state, CHAT)
+    bot = StubBot()
+    answered_before_lookup = []
+    real = pipeline.get_user
+
+    def spy(db_path, chat_id):
+        answered_before_lookup.append(len(bot.answers))
+        return real(db_path, chat_id)
+
+    monkeypatch.setattr(app.pipeline, "get_user", spy)
+
+    tap(open_state, bot, "t:done")
+
+    assert answered_before_lookup == [1]
+    assert bot.answers == [("cb1", None, False)]
+    ((text, kwargs),) = bot.edits
+    assert text == app.topics_confirmation([AI, SCIENCE])
+    assert (kwargs["chat_id"], kwargs["message_id"]) == (CHAT, 900)
+    assert saved_topics(open_state) is None  # untouched user keeps the defaults (NULL)
+
+
+def test_topic_done_confirms_the_users_choice(open_state):
+    pipeline.save_user_topics(open_state.db_path, CHAT, ["science"], NOW)
+    bot = StubBot()
+
+    tap(open_state, bot, "t:done")
+
+    assert bot.edits[0][0].startswith("You'll get: Science.")
+
+
+def test_topics_confirmation_lists_labels():
+    assert app.topics_confirmation([AI, SCIENCE]).startswith("You'll get: AI & Tech, Science. ")
+
+
+def test_topic_toggle_with_a_too_old_query_is_still_saved(open_state, caplog):
+    register_users(open_state, CHAT)
+    bot = StubBot(answer_error=BadRequest("Query is too old and response timeout expired or query id is invalid"))
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        tap(open_state, bot, "t:ai")  # no exception: on_error (and its "Something went wrong") never runs
+
+    assert saved_topics(open_state) == ("science",)
+    assert len(bot.markups) == 1
+    assert bot.sent == []
+    assert "could not answer a button tap" in caplog.text
+
+
+def test_topic_done_with_a_too_old_query_still_confirms(open_state):
+    register_users(open_state, CHAT)
+    bot = StubBot(answer_error=BadRequest("Query is too old"))
+
+    tap(open_state, bot, "t:done")
+
+    assert len(bot.edits) == 1
+
+
+def test_topic_lookup_failure_still_answers_the_query(open_state, monkeypatch):
+    def fail(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app.pipeline, "get_user", fail)
+    bot = StubBot()
+
+    with pytest.raises(sqlite3.OperationalError):
+        tap(open_state, bot, "t:ai")
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.markups == []
+
+
+def test_topic_save_failure_still_answers_the_query(open_state, monkeypatch):
+    def fail(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app.pipeline, "save_user_topics", fail)
+    register_users(open_state, CHAT)
+    bot = StubBot()
+
+    with pytest.raises(sqlite3.OperationalError):
+        tap(open_state, bot, "t:ai")
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.markups == []
+
+
+def test_topic_keyboard_edit_failure_is_only_logged(open_state, caplog):
+    register_users(open_state, CHAT)
+    bot = StubBot(markup_error=BadRequest("Message to edit not found"))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        tap(open_state, bot, "t:ai")
+
+    assert saved_topics(open_state) == ("science",)
+    assert "could not update the topic picker" in caplog.text
+
+
+def test_topic_done_edit_failure_is_only_logged(open_state, caplog):
+    register_users(open_state, CHAT)
+    bot = StubBot(edit_error=BadRequest("Message is not modified"))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        tap(open_state, bot, "t:done")
+
+    assert "could not update the topic picker" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [("t:ai", "ai"), ("t:science", "science"), ("t:done", "done"), ("t:sports", None), ("t:", None),
+     ("t:../x", None), ("x:ai", None), ("ai", None), ("", None), (None, None)],
+)
+def test_parse_topic_callback(data, expected):
+    assert app.parse_topic_callback(data, [AI, SCIENCE]) == expected
+
+
+def test_stale_callback_is_answered(open_state):
+    bot = StubBot()
+
+    run(app.stale_callback(make_callback(bot, "old:button"), make_context(bot, open_state)))
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.sent == []
+
+
+def test_build_application_routes_picker_taps_and_other_buttons(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+    picker, stale = [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)]
+    bot = StubBot()
+
+    assert picker.callback is app.topic_callback and stale.callback is app.stale_callback
+    assert picker.check_update(make_callback(bot, "t:ai"))
+    assert not picker.check_update(make_callback(bot, "x:ai"))
+    assert stale.check_update(make_callback(bot, "x:ai"))
+
+
+def test_build_application_rejects_an_unknown_access_mode(tmp_path):
+    with pytest.raises(ValueError, match="access mode"):
+        build(tmp_path / "x.sqlite", with_jobs=False, access_mode="closed")
+
+
+def test_build_application_defaults_to_open_mode(tmp_path):
+    state = build(tmp_path / "x.sqlite", with_jobs=False).bot_data[STATE_KEY]
+
+    assert state.access_mode == "open"
+    assert state.admin_chat_ids == frozenset()
+
+
+# user_topics / topic_recipients
+
+
+def test_user_topics_no_user_gets_every_topic(open_state):
+    assert open_state.user_topics(None) == [AI, SCIENCE]
+
+
+@pytest.mark.parametrize("topics", [None, (), ("sports",), ("sports", "weather")])
+def test_user_topics_null_empty_or_stale_choice_gets_the_defaults(open_state, topics):
+    open_state.default_topics = ("science",)
+
+    assert open_state.user_topics(make_user(1, topics)) == [SCIENCE]
+
+
+def test_user_topics_skips_stale_keys_but_keeps_valid_ones(open_state):
+    assert open_state.user_topics(make_user(1, ("sports", "science"))) == [SCIENCE]
+
+
+def test_user_topics_are_in_catalog_order(open_state):
+    assert open_state.user_topics(make_user(1, ("science", "ai"))) == [AI, SCIENCE]
+
+
+@pytest.mark.parametrize("defaults", [("nope",), ()])
+def test_user_topics_defaults_matching_nothing_mean_every_topic(open_state, defaults):
+    open_state.default_topics = defaults
+
+    assert open_state.user_topics(None) == [AI, SCIENCE]
+
+
+def test_topic_recipients_follow_each_users_choice(open_state):
+    users = [make_user(1, ("ai",)), make_user(2, ("science",)), make_user(3)]
+
+    assert app.topic_recipients(open_state, users, AI) == [1, 3]
+    assert app.topic_recipients(open_state, users, SCIENCE) == [2, 3]
+
+
+def test_topic_recipients_in_allowlist_mode_only_allowed_chats_and_admins(state):
+    state.allowed_chat_ids = frozenset({1})
+    state.admin_chat_ids = frozenset({3})
+    users = [make_user(1), make_user(2), make_user(3)]
+
+    assert app.topic_recipients(state, users, AI) == [1, 3]
+
+
+# digest_job with users
+
+
+def choose(state, chat_id, *topics):
+    pipeline.save_user_topics(state.db_path, chat_id, list(topics), NOW)
+
+
+def test_digest_job_sends_each_topic_to_its_recipients_only(open_state, ai_clusters):
+    choose(open_state, 1, "ai")
+    choose(open_state, 2, "science")
+    register_users(open_state, 3)  # no choice: every topic
+    bot = StubBot()
+
+    run(app.digest_job(make_context(bot, open_state)))
+
+    assert len(bot.texts(1)) == 3 and bot.texts(1)[0].startswith("<b>AI &amp; Tech</b>")
+    assert len(bot.texts(2)) == 1 and bot.texts(2)[0].startswith("<b>Science</b>")
+    assert len(bot.texts(3)) == 4
+    assert open_state.llm.call_count == 1
+
+
+def test_digest_job_skips_a_topic_nobody_gets_without_building_it(open_state, ai_clusters, caplog):
+    choose(open_state, 1, "science")
+    bot = StubBot()
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(app.digest_job(make_context(bot, open_state)))
+
+    assert open_state.llm.call_count == 0
+    assert pipeline.find_today_digest(open_state.db_path, "ai", NOW, PARIS) is None
+    assert bot.texts(1)[0].startswith("<b>Science</b>")
+    assert "ai: no recipients" in caplog.text
+
+
+def test_digest_job_skips_inactive_users(open_state, ai_clusters):
+    register_users(open_state, 1, 2)
+    pipeline.deactivate_user(open_state.db_path, 2)
+    bot = StubBot()
+
+    run(app.digest_job(make_context(bot, open_state)))
+
+    assert bot.send_attempts.count(2) == 0
+    assert len(bot.texts(1)) == 4
+
+
+def test_digest_job_forbidden_marks_the_user_inactive_and_others_continue(open_state, ai_clusters, caplog):
+    register_users(open_state, 1, 2)
+    open_state.seen.update({1: NOW, 2: NOW})
+    bot = StubBot(fail_for={1: Forbidden("Forbidden: bot was blocked by the user")})
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(app.digest_job(make_context(bot, open_state)))
+
+    assert user_of(open_state, 1).active is False
+    assert 1 not in open_state.seen and 2 in open_state.seen
+    assert bot.send_attempts.count(1) == 1  # not tried again for the next topic
+    assert len(bot.texts(2)) == 4  # AI header + 2 stories, then science
+    assert "blocked the bot" in caplog.text
+
+
+def test_user_who_blocked_the_bot_is_reactivated_by_their_next_message(open_state, ai_clusters):
+    register_users(open_state, 1)
+    open_state.seen[1] = NOW
+    bot = StubBot(fail_for={1: Forbidden("Forbidden: bot was blocked by the user")})
+    run(app.digest_job(make_context(bot, open_state)))
+
+    assert passes(open_state, make_update(StubBot(), "I'm back", chat_id=1), StubBot())
+
+    assert user_of(open_state, 1).active is True
+    assert open_state.seen[1] == NOW
+
+
+def test_digest_job_deactivation_failure_is_only_logged(open_state, ai_clusters, monkeypatch, caplog):
+    def fail(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app.pipeline, "deactivate_user", fail)
+    register_users(open_state, 1, 2)
+    bot = StubBot(fail_for={1: Forbidden("Forbidden: bot was blocked by the user")})
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.digest_job(make_context(bot, open_state)))
+
+    assert len(bot.texts(2)) == 4
+    assert "could not mark the user inactive" in caplog.text
+
+
+def test_digest_job_user_listing_failure_skips_only_that_topic(open_state, ai_clusters, monkeypatch, caplog):
+    register_users(open_state, 1)
+    real = pipeline.list_active_users
+    calls = []
+
+    def flaky(db_path):
+        calls.append(db_path)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(db_path)
+
+    monkeypatch.setattr(app.pipeline, "list_active_users", flaky)
+    bot = StubBot()
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.digest_job(make_context(bot, open_state)))
+
+    assert [t[:15] for t in bot.texts(1)] == ["<b>Science</b> "]
+    assert "could not list the digest's recipients" in caplog.text
+
+
+def test_digest_command_without_argument_sends_the_users_topics(open_state, ai_clusters):
+    choose(open_state, CHAT, "science")
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, open_state)))
+
+    assert not any("AI &amp; Tech" in t for t in bot.texts())
+    assert any(t.startswith("<b>Science</b>") for t in bot.texts())
+    assert open_state.llm.call_count == 0
+
+
+# digest_lock: held while building, not while sending
+
+
+class GatedBot(StubBot):
+    """``send_message`` to ``held_chat`` waits until ``release`` is set (events made inside the loop)."""
+
+    def __init__(self, held_chat, **kwargs):
+        super().__init__(**kwargs)
+        self.held_chat = held_chat
+        self.entered = self.release = None
+
+    async def send_message(self, chat_id=None, text=None, **kwargs):
+        if chat_id == self.held_chat and not self.release.is_set():
+            self.entered.set()
+            await self.release.wait()
+        return await super().send_message(chat_id, text, **kwargs)
+
+
+def test_digest_command_is_not_held_up_by_the_jobs_send(open_state, ai_clusters):
+    choose(open_state, 1, "ai")
+    bot = GatedBot(held_chat=1)
+
+    async def scenario():
+        bot.entered, bot.release = asyncio.Event(), asyncio.Event()
+        job = asyncio.create_task(app.digest_job(make_context(bot, open_state)))
+        await asyncio.wait_for(bot.entered.wait(), 5)  # the job is now sending to chat 1
+        lock_free = not open_state.digest_lock.locked()
+        await asyncio.wait_for(
+            app.digest_command(make_update(bot, "/digest ai"), make_context(bot, open_state, args=["ai"])), 5
+        )
+        mine = list(bot.texts(CHAT))
+        bot.release.set()
+        await job
+        return lock_free, mine
+
+    lock_free, mine = run(scenario())
+
+    assert lock_free
+    assert len(mine) == 3 and "Top 2 stories" in mine[0]  # no "being built" or "Building" note
+    assert len(bot.texts(1)) == 3
+    assert open_state.llm.call_count == 1
+
+
+def test_digest_command_and_job_racing_on_an_unbuilt_topic_build_it_once(open_state, ai_clusters, monkeypatch):
+    """The build waits (briefly) for a second lookup: without the lock, the second caller would build too."""
+    choose(open_state, 1, "ai")
+    bot = StubBot()
+    real_find, real_build = pipeline.find_today_digest, pipeline.build_today_digest
+    finds, builds, second_find = [], [], threading.Event()
+
+    def find(*args):
+        finds.append(args[1])
+        if len(finds) >= 2:
+            second_find.set()
+        return real_find(*args)
+
+    def build(*args):
+        builds.append(args[3].key)
+        second_find.wait(0.3)  # times out under the lock: the second lookup waits for this build
+        return real_build(*args)
+
+    monkeypatch.setattr(app.pipeline, "find_today_digest", find)
+    monkeypatch.setattr(app.pipeline, "build_today_digest", build)
+
+    async def scenario():
+        await asyncio.gather(
+            app.digest_command(make_update(bot, "/digest ai"), make_context(bot, open_state, args=["ai"])),
+            app.digest_job(make_context(bot, open_state)),
+        )
+
+    run(scenario())
+
+    assert builds == ["ai"]
+    assert open_state.llm.call_count == 1
+    assert any("Top 2 stories" in t for t in bot.texts(CHAT))
+    assert any("Top 2 stories" in t for t in bot.texts(1))
+
+
+def test_digest_lock_is_free_after_a_delivery(open_state, ai_clusters):
+    run(app.deliver_topic(StubBot(), open_state, AI, [1]))
+
+    assert not open_state.digest_lock.locked()
+
+
+# post_init: users
+
+
+def test_post_init_seeds_seen_with_active_users_and_syncs_admins(open_state):
+    spy = ClientSpy()
+    open_state.qdrant_factory = lambda: spy
+    register_users(open_state, 1, 2)
+    pipeline.deactivate_user(open_state.db_path, 2)
+
+    try:
+        run(app.post_init(lifecycle_app(open_state, StubBot())))
+        assert open_state.seen == {1: NOW, ADMIN: NOW}
+        assert user_of(open_state, ADMIN).is_admin is True
+    finally:
+        spy.real.close()

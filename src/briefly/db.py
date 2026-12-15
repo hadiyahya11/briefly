@@ -1,4 +1,4 @@
-"""SQLite storage: articles, digests, the Telegram messages that show their stories, and chats about them.
+"""SQLite storage: articles, digests, the Telegram messages that show their stories, chats about them, users.
 
 Design notes:
 
@@ -110,6 +110,22 @@ CREATE TABLE IF NOT EXISTS chat_turns (
     created_at  TEXT    NOT NULL             -- ISO-8601 UTC
 );
 CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_story ON chat_turns (chat_id, story_id, id);
+
+-- Milestone 6: the bot's users, one per private chat (chat id = user id).
+-- topics: JSON list of topic keys, NULL = not chosen yet (config.DEFAULT_TOPICS).
+-- active = 0: Telegram refused a message (the user blocked the bot); their
+-- next message sets it back to 1. digest_time / timezone: reserved for
+-- per-user delivery times (NULL = DIGEST_SEND_TIME / DIGEST_TIMEZONE).
+CREATE TABLE IF NOT EXISTS users (
+    chat_id       INTEGER PRIMARY KEY,
+    created_at    TEXT    NOT NULL,          -- ISO-8601 UTC
+    last_seen_at  TEXT    NOT NULL,          -- ISO-8601 UTC, refreshed at most every USER_SEEN_UPDATE_MINUTES
+    topics        TEXT,
+    active        INTEGER NOT NULL DEFAULT 1,
+    is_admin      INTEGER NOT NULL DEFAULT 0,
+    digest_time   TEXT,                      -- "HH:MM", unused until per-user delivery times
+    timezone      TEXT                       -- IANA name, unused until per-user delivery times
+);
 """
 
 
@@ -626,3 +642,158 @@ def get_latest_discussed_story(conn: sqlite3.Connection, chat_id: int, *, since:
     if row is None or row["created_at"] < to_utc_iso(since):
         return None
     return _sent_story(conn, row["story_id"], chat_id=chat_id, message_id=row["message_id"])
+
+
+# --- users (Milestone 6) ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class User:
+    """A registered chat (the bot only serves private chats, so chat id = user id).
+
+    ``topics`` is None until the user picks topics (they get the defaults
+    then); an empty tuple can't be stored through the bot (the picker keeps
+    at least one), and is treated like None by the bot.
+    """
+
+    chat_id: int
+    created_at: datetime
+    last_seen_at: datetime
+    topics: tuple[str, ...] | None
+    active: bool
+    is_admin: bool
+    digest_time: str | None = None
+    timezone: str | None = None
+
+
+def _parse_topics(value: str | None) -> tuple[str, ...] | None:
+    """``users.topics`` -> a tuple of keys; NULL or unreadable JSON -> None (the defaults).
+
+    Unreadable JSON can only come from a hand edit; falling back to the
+    defaults beats crashing the digest job for every user.
+    """
+    if value is None:
+        return None
+    try:
+        keys = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(keys, list):
+        return None
+    return tuple(k for k in keys if isinstance(k, str))
+
+
+def _user(row: sqlite3.Row) -> User:
+    return User(
+        chat_id=row["chat_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        last_seen_at=datetime.fromisoformat(row["last_seen_at"]),
+        topics=_parse_topics(row["topics"]),
+        active=bool(row["active"]),
+        is_admin=bool(row["is_admin"]),
+        digest_time=row["digest_time"],
+        timezone=row["timezone"],
+    )
+
+
+def get_user(conn: sqlite3.Connection, chat_id: int) -> User | None:
+    """The user of ``chat_id``, or None if this chat never registered."""
+    row = conn.execute("SELECT * FROM users WHERE chat_id = ?", (chat_id,)).fetchone()
+    return _user(row) if row is not None else None
+
+
+def list_users(conn: sqlite3.Connection, *, active_only: bool = False) -> list[User]:
+    """Every user (``active_only``: only those we can still message), oldest registration first.
+
+    A few hundred rows at most. Which topics a user gets (their choice, else
+    the defaults) is decided by the bot (``BotState.user_topics``), in one
+    place, not in SQL.
+    """
+    query = "SELECT * FROM users" + (" WHERE active = 1" if active_only else "") + " ORDER BY created_at, chat_id"
+    return [_user(row) for row in conn.execute(query)]
+
+
+def upsert_user_seen(conn: sqlite3.Connection, chat_id: int, now: datetime, *, is_admin: bool = False) -> bool:
+    """Record that ``chat_id`` just used the bot; return True if the user was created. Doesn't commit.
+
+    Creates the user if missing, else refreshes ``last_seen_at``. Also sets
+    ``active = 1`` (a user who wrote to us can be written to again: they
+    unblocked the bot) and ``is_admin`` (the config's admin list is the truth,
+    so a removed admin loses the flag on their next visit). Two statements
+    (``INSERT OR IGNORE`` then ``UPDATE``) instead of one ``ON CONFLICT``
+    upsert, because the insert's rowcount tells whether the user is new.
+    """
+    seen = to_utc_iso(now)
+    created = conn.execute(
+        "INSERT OR IGNORE INTO users (chat_id, created_at, last_seen_at, is_admin) VALUES (?, ?, ?, ?)",
+        (chat_id, seen, seen, int(is_admin)),
+    ).rowcount == 1
+    if not created:
+        conn.execute(
+            "UPDATE users SET last_seen_at = ?, active = 1, is_admin = ? WHERE chat_id = ?",
+            (seen, int(is_admin), chat_id),
+        )
+    return created
+
+
+def count_users(conn: sqlite3.Connection, *, active_only: bool = False) -> int:
+    """Number of registered users (``active_only``: only those we can still message)."""
+    query = "SELECT COUNT(*) FROM users" + (" WHERE active = 1" if active_only else "")
+    return conn.execute(query).fetchone()[0]
+
+
+def set_user_topics(conn: sqlite3.Connection, chat_id: int, topics: Sequence[str] | None) -> bool:
+    """Store the user's topic keys (None = back to the defaults); False if the user doesn't exist. Doesn't commit.
+
+    Keys are stored as given (the bot validates them against the catalog),
+    deduplicated in order.
+    """
+    value = None if topics is None else json.dumps(list(dict.fromkeys(topics)))
+    return conn.execute("UPDATE users SET topics = ? WHERE chat_id = ?", (value, chat_id)).rowcount == 1
+
+
+def set_user_active(conn: sqlite3.Connection, chat_id: int, active: bool) -> bool:
+    """Mark the user reachable or not (blocked the bot); False if the user doesn't exist. Doesn't commit."""
+    return conn.execute("UPDATE users SET active = ? WHERE chat_id = ?", (int(active), chat_id)).rowcount == 1
+
+
+def sync_admins(conn: sqlite3.Connection, admin_ids: Iterable[int], now: datetime) -> None:
+    """Make exactly ``admin_ids`` the admins: create missing ones, set and clear the flags. Doesn't commit.
+
+    Run at startup, so the owner is a user (and gets the daily digest) before
+    ever writing to the bot again, and a chat removed from the admin list
+    loses the flag. A created admin's ``last_seen_at`` is ``now``.
+    """
+    ids = sorted(set(admin_ids))
+    stamp = to_utc_iso(now)
+    conn.executemany(
+        "INSERT OR IGNORE INTO users (chat_id, created_at, last_seen_at) VALUES (?, ?, ?)",
+        ((chat_id, stamp, stamp) for chat_id in ids),
+    )
+    conn.execute("UPDATE users SET is_admin = 0 WHERE is_admin = 1")
+    conn.executemany("UPDATE users SET is_admin = 1 WHERE chat_id = ?", ((chat_id,) for chat_id in ids))
+
+
+def register_known_chats(conn: sqlite3.Connection) -> int:
+    """Create a user for every private chat seen in ``story_messages`` / ``chat_turns``; return how many. Doesn't commit.
+
+    Keeps the chats of the M4 allowlist era (their digests and conversations)
+    when the users table appears. Meant to run **once**, on the empty table
+    (``pipeline.init_users`` checks): run later, it would bring back users
+    deleted since. A user-delete command must also delete the chat's
+    ``story_messages`` and ``chat_turns`` (personal data). Dates come from that history: first message
+    as ``created_at``, latest as ``last_seen_at``. Private chats have positive
+    ids (groups are negative), and existing users are left untouched.
+    """
+    return conn.execute(
+        """
+        INSERT OR IGNORE INTO users (chat_id, created_at, last_seen_at)
+        SELECT chat_id, MIN(at), MAX(at) FROM (
+            SELECT chat_id, sent_at AS at FROM story_messages
+            UNION ALL
+            SELECT chat_id, created_at AS at FROM chat_turns
+        )
+        WHERE chat_id > 0
+        GROUP BY chat_id
+        """
+    ).rowcount

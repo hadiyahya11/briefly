@@ -20,7 +20,7 @@ The agents live in `.claude/agents/`. After each milestone, the main assistant w
 ```bash
 conda activate briefly                                 # Python 3.11
 pip install -r requirements.txt && pip install -e .   # editable install of src/briefly
-cp .env.example .env                                  # GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, ALLOWED_CHAT_IDS
+cp .env.example .env                                  # GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, ADMIN_CHAT_IDS (+ optional ACCESS_MODE, ALLOWED_CHAT_IDS)
 pytest                                                # tests/ (no network, fake LLM)
 pytest tests/test_x.py::test_name                     # single test
 ```
@@ -36,6 +36,7 @@ One process: python-telegram-bot's `JobQueue` schedules ingestion (every `INGEST
 3. **Cluster**: within each topic, over the last `CLUSTER_WINDOW_HOURS`, agglomerative clustering on cosine distance. Clusters are ranked by number of distinct sources, then recency.
 4. **Digest** (`llm/`): one structured Gemini call per topic (Pydantic `response_schema`) keeps usage within the free tier. Digests and Telegram message ID → cluster mappings are stored in SQLite.
 5. **Chat** (`bot/`): a reply to a story message is answered from that cluster's full articles, plus archive hybrid search for background and the last N chat turns; general knowledge only for definitions/background, labelled by source. Per-job Gemini models: digests use `GEMINI_MODEL` (Flash, ~3 calls/day), chat uses `CHAT_GEMINI_MODEL` (Flash-Lite, larger free-tier quota). Answers are labelled by source; when the first answer flags a search or leans on general knowledge, `web/` searches Tavily (global daily cap) and a second call answers with cited web results.
+6. **Users and access** (`bot/app.py`, `users` table): with `ACCESS_MODE=open` (default) any private chat is registered on first contact, up to `MAX_USERS`; `allowlist` keeps the M4 `ALLOWED_CHAT_IDS` behaviour; `ADMIN_CHAT_IDS` always pass. Each user picks topics with inline buttons (`/start`, `/topics`); digests are still built once per topic per day and sent to the users who chose that topic (a topic nobody wants is not built).
 
 `src/briefly/config.py` is the single source of truth for paths (all built from `PROJECT_ROOT`, so commands work from any directory), model names, tunables and secrets.
 
