@@ -114,17 +114,24 @@ CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_story ON chat_turns (chat_id, sto
 -- Milestone 6: the bot's users, one per private chat (chat id = user id).
 -- topics: JSON list of topic keys, NULL = not chosen yet (config.DEFAULT_TOPICS).
 -- active = 0: Telegram refused a message (the user blocked the bot); their
--- next message sets it back to 1. digest_time / timezone: reserved for
--- per-user delivery times (NULL = DIGEST_SEND_TIME / DIGEST_TIMEZONE).
+-- next message sets it back to 1. paused = 1: the user asked for no daily
+-- digest (/pause); unrelated to active. digest_time / timezone: when the
+-- daily digest is due (NULL = DIGEST_SEND_TIME / DIGEST_TIMEZONE).
+-- last_digest_on: the user's local date of the last scheduled delivery, so
+-- a day is delivered once (restarts included). No names or usernames.
+-- paused and last_digest_on came after the table shipped: MIGRATIONS adds
+-- them to an older database.
 CREATE TABLE IF NOT EXISTS users (
-    chat_id       INTEGER PRIMARY KEY,
-    created_at    TEXT    NOT NULL,          -- ISO-8601 UTC
-    last_seen_at  TEXT    NOT NULL,          -- ISO-8601 UTC, refreshed at most every USER_SEEN_UPDATE_MINUTES
-    topics        TEXT,
-    active        INTEGER NOT NULL DEFAULT 1,
-    is_admin      INTEGER NOT NULL DEFAULT 0,
-    digest_time   TEXT,                      -- "HH:MM", unused until per-user delivery times
-    timezone      TEXT                       -- IANA name, unused until per-user delivery times
+    chat_id         INTEGER PRIMARY KEY,
+    created_at      TEXT    NOT NULL,        -- ISO-8601 UTC
+    last_seen_at    TEXT    NOT NULL,        -- ISO-8601 UTC, refreshed at most every USER_SEEN_UPDATE_MINUTES
+    topics          TEXT,
+    active          INTEGER NOT NULL DEFAULT 1,
+    is_admin        INTEGER NOT NULL DEFAULT 0,
+    digest_time     TEXT,                    -- "HH:MM", local time in the user's timezone
+    timezone        TEXT,                    -- IANA name, e.g. "Europe/London"
+    paused          INTEGER NOT NULL DEFAULT 0,
+    last_digest_on  TEXT                     -- "YYYY-MM-DD", the user's local date
 );
 """
 
@@ -148,9 +155,44 @@ def connect(path: Path = config.DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-def init_db(conn: sqlite3.Connection) -> None:
-    """Create tables and indexes if they don't exist. Safe to call on every start."""
+# Columns added to a table after it first shipped: ``CREATE TABLE IF NOT
+# EXISTS`` leaves an existing table as it is, so ``init_db`` adds these to an
+# older database. Only add columns that are nullable or have a DEFAULT
+# (SQLite's ``ADD COLUMN`` can't fill existing rows otherwise).
+MIGRATIONS: dict[str, dict[str, str]] = {
+    "users": {
+        "paused": "INTEGER NOT NULL DEFAULT 0",
+        "last_digest_on": "TEXT",
+    },
+}
+
+
+def init_db(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    """Create tables and indexes if they don't exist, then add missing columns. Safe to call on every start.
+
+    Returns the columns the migration added, per table (empty on a new or
+    up-to-date database), so a caller can run a one-time data fix only when
+    the column it depends on has just appeared.
+    """
     conn.executescript(SCHEMA)
+    added = {table: add_missing_columns(conn, table, columns) for table, columns in MIGRATIONS.items()}
+    return {table: names for table, names in added.items() if names}
+
+
+def add_missing_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> list[str]:
+    """``ALTER TABLE ... ADD COLUMN`` for each column ``table`` lacks; return the names added. Commits.
+
+    A tiny idempotent migration: ``PRAGMA table_info`` lists the existing
+    columns, so a second run adds nothing. Table and column names can't be
+    ``?`` parameters (they're identifiers, not values), so they're formatted
+    into the SQL: only pass names from code (``MIGRATIONS``), never user input.
+    """
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    added = [name for name in columns if name not in existing]
+    with conn:
+        for name in added:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {columns[name]}")
+    return added
 
 
 def to_utc_iso(dt: datetime) -> str:
@@ -664,6 +706,18 @@ class User:
     is_admin: bool
     digest_time: str | None = None
     timezone: str | None = None
+    paused: bool = False
+    last_digest_on: date | None = None
+
+
+def _parse_date(value: str | None) -> date | None:
+    """``"2026-12-15"`` -> a date; NULL or unreadable -> None (treated as "never delivered")."""
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 def _parse_topics(value: str | None) -> tuple[str, ...] | None:
@@ -693,6 +747,8 @@ def _user(row: sqlite3.Row) -> User:
         is_admin=bool(row["is_admin"]),
         digest_time=row["digest_time"],
         timezone=row["timezone"],
+        paused=bool(row["paused"]),
+        last_digest_on=_parse_date(row["last_digest_on"]),
     )
 
 
@@ -797,3 +853,124 @@ def register_known_chats(conn: sqlite3.Connection) -> int:
         GROUP BY chat_id
         """
     ).rowcount
+
+
+def _update_user(conn: sqlite3.Connection, chat_id: int, column: str, value: object) -> bool:
+    """``UPDATE users SET <column> = ?`` for one user; False if the user doesn't exist. Doesn't commit.
+
+    ``column`` is an identifier from this module (never user input); the value is a ``?`` parameter.
+    """
+    return conn.execute(f"UPDATE users SET {column} = ? WHERE chat_id = ?", (value, chat_id)).rowcount == 1
+
+
+def set_user_digest_time(conn: sqlite3.Connection, chat_id: int, digest_time: str | None) -> bool:
+    """Store the user's delivery time (``"HH:MM"``, validated by the bot; None = the default). Doesn't commit."""
+    return _update_user(conn, chat_id, "digest_time", digest_time)
+
+
+def set_user_timezone(conn: sqlite3.Connection, chat_id: int, tz_name: str | None) -> bool:
+    """Store the user's IANA timezone name (validated by the bot; None = the default). Doesn't commit."""
+    return _update_user(conn, chat_id, "timezone", tz_name)
+
+
+def set_user_paused(conn: sqlite3.Connection, chat_id: int, paused: bool) -> bool:
+    """Pause or resume the user's daily digest; False if the user doesn't exist. Doesn't commit."""
+    return _update_user(conn, chat_id, "paused", int(paused))
+
+
+def set_last_digest_on(conn: sqlite3.Connection, deliveries: Iterable[tuple[int, date]]) -> None:
+    """Record ``(chat_id, local_day)`` scheduled deliveries; never moves a date backwards. Doesn't commit.
+
+    ``MAX`` on ISO date strings (they sort as dates) keeps a later day when
+    an older one arrives (e.g. a timezone change carried the date forward).
+    """
+    conn.executemany(
+        """
+        UPDATE users SET last_digest_on = CASE
+            WHEN last_digest_on IS NULL OR last_digest_on < ? THEN ? ELSE last_digest_on END
+        WHERE chat_id = ?
+        """,
+        ((day.isoformat(), day.isoformat(), chat_id) for chat_id, day in deliveries),
+    )
+
+
+def mark_received_today(conn: sqlite3.Connection, day: date, tz: tzinfo) -> int:
+    """Set ``last_digest_on = day`` for users who received a message of ``day``'s digest on ``day``. Doesn't commit.
+
+    For the switch from the single daily job to per-user times: a user the
+    old job already served today mustn't get the digest again. Only users
+    with no delivery recorded yet and no timezone of their own (``day`` and
+    ``tz`` are the server's, ``DIGEST_TIMEZONE``, which is theirs then).
+    Story messages of chat answers count only if the story is from a digest
+    created that day too, i.e. today's digest reached them. Returns the
+    number of users marked.
+    """
+    start, end = (to_utc_iso(bound) for bound in local_day_bounds(day, tz))
+    return conn.execute(
+        """
+        UPDATE users SET last_digest_on = ?
+        WHERE last_digest_on IS NULL AND timezone IS NULL AND chat_id IN (
+            SELECT sm.chat_id FROM story_messages AS sm
+            JOIN digest_stories AS ds ON ds.id = sm.story_id
+            JOIN digests AS d ON d.id = ds.digest_id
+            WHERE sm.sent_at >= ? AND sm.sent_at < ? AND d.created_at >= ? AND d.created_at < ?
+        )
+        """,
+        (day.isoformat(), start, end, start, end),
+    ).rowcount
+
+
+def chats_with_stories(conn: sqlite3.Connection, story_ids: Iterable[int]) -> set[int]:
+    """The chats that have a ``story_messages`` row for any of ``story_ids`` (i.e. already got that digest).
+
+    The tick asks this once per topic before sending, so a run interrupted
+    by a crash resumes without duplicates: a chat already sent a topic's
+    digest (by the tick or by ``/digest``) skips it. One ``IN (?, ...)``
+    query; the placeholders are generated, the ids are parameters.
+    """
+    ids = sorted(set(story_ids))
+    if not ids:
+        return set()
+    placeholders = ", ".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT DISTINCT chat_id FROM story_messages WHERE story_id IN ({placeholders})", ids
+    )
+    return {row["chat_id"] for row in rows}
+
+
+@dataclass(frozen=True)
+class DeletedData:
+    """Rows removed by ``delete_user_data``, per table."""
+
+    users: int
+    story_messages: int
+    chat_turns: int
+
+
+def delete_user_data(conn: sqlite3.Connection, chat_id: int) -> DeletedData:
+    """Delete every row about ``chat_id``: the user (settings, delivery record), story messages, chat turns. Doesn't commit.
+
+    Call it in one ``with conn:`` so the data goes all at once. Digests and
+    articles aren't personal (shared by every user) and stay.
+    """
+    params = (chat_id,)
+    return DeletedData(
+        users=conn.execute("DELETE FROM users WHERE chat_id = ?", params).rowcount,
+        story_messages=conn.execute("DELETE FROM story_messages WHERE chat_id = ?", params).rowcount,
+        chat_turns=conn.execute("DELETE FROM chat_turns WHERE chat_id = ?", params).rowcount,
+    )
+
+
+def prune_chat_history(conn: sqlite3.Connection, before: datetime) -> tuple[int, int]:
+    """Delete chat turns and story messages older than ``before``; return ``(turns, story_messages)``. Doesn't commit.
+
+    Retention for personal data (``CHAT_TURN_RETENTION_DAYS``). A reply to a
+    pruned story message then gets the bot's "not a story" answer
+    (``get_story_for_message`` returns None), and an old conversation is
+    long past the follow-up window, so nothing breaks. Timestamps are UTC
+    ISO-8601 strings, so the comparison is textual.
+    """
+    cutoff = to_utc_iso(before)
+    turns = conn.execute("DELETE FROM chat_turns WHERE created_at < ?", (cutoff,)).rowcount
+    messages = conn.execute("DELETE FROM story_messages WHERE sent_at < ?", (cutoff,)).rowcount
+    return turns, messages

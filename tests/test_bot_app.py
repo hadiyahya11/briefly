@@ -790,7 +790,9 @@ def test_post_init_opens_resources_and_sets_menu(state, tmp_path):
         assert isinstance(state.qdrant, LockedQdrant)
         assert spy.real.collection_exists(config.COLLECTION)  # ensure_collection ran
         assert state.llm.model == "from-factory"
-        assert [c.command for c in bot.commands] == ["digest", "topics", "sources", "help"]
+        assert [c.command for c in bot.commands] == [
+            "digest", "topics", "time", "timezone", "pause", "resume", "sources", "privacy", "forget", "help",
+        ]
     finally:
         spy.real.close()
 
@@ -2477,7 +2479,8 @@ def test_open_gate_full_callback_gets_an_alert_once(open_state):
     assert not passes(open_state, make_callback(bot, "t:ai", chat_id=NEWCOMER), bot)
     assert not passes(open_state, make_callback(bot, "t:ai", chat_id=NEWCOMER, update_id=2), bot)
 
-    assert bot.answers == [("cb1", app.BOT_FULL, True)]
+    # the alert once; a repeat tap is answered silently (no spinning button)
+    assert bot.answers == [("cb1", app.BOT_FULL, True), ("cb2", None, False)]
     assert bot.sent == []
 
 
@@ -2497,7 +2500,7 @@ def test_open_gate_drops_group_callbacks_silently(open_state, touches, chat_type
 
     assert not passes(open_state, make_callback(bot, "t:ai", chat_id=-100, chat_type=chat_type), bot)
 
-    assert bot.answers == [] and bot.sent == []
+    assert bot.answers == [("cb1", None, False)] and bot.sent == []  # answered silently, nothing else
     assert touches == []
 
 
@@ -2910,10 +2913,12 @@ def test_stale_callback_is_answered(open_state):
 
 def test_build_application_routes_picker_taps_and_other_buttons(tmp_path):
     application = build(tmp_path / "x.sqlite", with_jobs=False)
-    picker, stale = [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)]
+    picker, forget, tz, stale = [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)]
     bot = StubBot()
 
     assert picker.callback is app.topic_callback and stale.callback is app.stale_callback
+    assert forget.callback is app.forget_callback and forget.check_update(make_callback(bot, "forget:yes"))
+    assert tz.callback is app.timezone_callback and tz.check_update(make_callback(bot, "tz:Asia/Tokyo"))
     assert picker.check_update(make_callback(bot, "t:ai"))
     assert not picker.check_update(make_callback(bot, "x:ai"))
     assert stale.check_update(make_callback(bot, "x:ai"))
@@ -3193,3 +3198,1360 @@ def test_post_init_seeds_seen_with_active_users_and_syncs_admins(open_state):
         assert user_of(open_state, ADMIN).is_admin is True
     finally:
         spy.real.close()
+
+
+# --- M6 step 2: per-user delivery times, pause, privacy ----------------------------------------
+
+from datetime import date, datetime, timezone  # noqa: E402
+
+from briefly.bot.app import PendingTopic  # noqa: E402
+
+UTC = timezone.utc
+DEC15 = date(2026, 12, 15)  # a Tuesday
+
+
+def utc(*args):
+    return datetime(*args, tzinfo=UTC)
+
+
+class Crash(BaseException):
+    """Escapes every ``except Exception``: stands in for the process dying mid-send."""
+
+
+@pytest.fixture
+def tick_state(open_state):
+    """Open mode, room for everyone, a settable clock (starts at NOW: Monday 11:00 Paris)."""
+    open_state.max_users = 100
+    open_state.clock = Clock(NOW)
+    return open_state
+
+
+@pytest.fixture
+def builds(monkeypatch):
+    """Digest builds: topics in ``builds.failing`` raise; others save a one-story digest. ``calls`` lists them."""
+    ctl = SimpleNamespace(failing=set(), calls=[])
+
+    def fake_build(db_path, qdrant, llm, topic, now, tz):
+        ctl.calls.append(topic.key)
+        if topic.key in ctl.failing:
+            raise LLMError("Gemini is down")
+        conn = db.connect(db_path)
+        try:
+            seed_digest(conn, topic=topic.key, created_at=now, stories=((("BBC", True),),))
+        finally:
+            conn.close()
+        return pipeline.find_today_digest(db_path, topic.key, now, tz)
+
+    monkeypatch.setattr(app.pipeline, "build_today_digest", fake_build)
+    return ctl
+
+
+def tick(state, at, bot=None):
+    """One digest tick at ``at``; return the bot (a fresh StubBot unless given)."""
+    bot = bot or StubBot()
+    state.clock.now = at
+    run(app.digest_job(make_context(bot, state)))
+    return bot
+
+
+HEADERS = {"<b>AI &amp; Tech</b>": "ai", "<b>Science</b>": "science"}
+
+
+def topics_sent(bot, chat_id):
+    """The topics whose header reached ``chat_id``, in order."""
+    return [key for text in bot.texts(chat_id) for prefix, key in HEADERS.items() if text.startswith(prefix)]
+
+
+def served(bot):
+    """Chats that received at least one digest header."""
+    return {chat for chat, text, _ in bot.sent if any(text.startswith(p) for p in HEADERS)}
+
+
+def last_day(state, chat_id):
+    return user_of(state, chat_id).last_digest_on
+
+
+def subscribe(state, chat_id, *topics, at=None, tz=None, paused=False):
+    """Register ``chat_id`` (on Monday) with topics, an optional time and timezone."""
+    choose(state, chat_id, *(topics or ("ai",)))
+    if at is not None:
+        pipeline.save_digest_time(state.db_path, chat_id, at, NOW)
+    if tz is not None:
+        pipeline.save_timezone(state.db_path, chat_id, tz, NOW, PARIS)
+    if paused:
+        pipeline.save_paused(state.db_path, chat_id, True, NOW)
+
+
+# digest tick: who is served when
+
+
+def test_tick_serves_each_user_at_their_own_local_time(tick_state, builds):
+    subscribe(tick_state, 1)  # 08:00 Paris = 07:00 UTC
+    subscribe(tick_state, 2, at="09:30")  # 08:30 UTC
+    subscribe(tick_state, 3, tz="Europe/London")  # 08:00 UTC
+    subscribe(tick_state, 4, tz="America/New_York")  # 13:00 UTC
+
+    schedule = [
+        (utc(2026, 12, 15, 6, 45), set()),
+        (utc(2026, 12, 15, 7, 0), {1}),
+        (utc(2026, 12, 15, 7, 15), set()),
+        (utc(2026, 12, 15, 8, 0), {3}),
+        (utc(2026, 12, 15, 8, 30), {2}),
+        (utc(2026, 12, 15, 12, 45), set()),
+        (utc(2026, 12, 15, 13, 0), {4}),
+        (utc(2026, 12, 15, 13, 15), set()),
+    ]
+    got = [(at, served(tick(tick_state, at))) for at, _ in schedule]
+
+    assert got == schedule
+    assert [last_day(tick_state, c) for c in (1, 2, 3, 4)] == [DEC15] * 4
+    assert builds.calls == ["ai"]  # built once, shared by everyone
+
+
+def test_tick_serves_a_user_once_per_local_day(tick_state, builds):
+    subscribe(tick_state, 1)
+
+    first = tick(tick_state, utc(2026, 12, 15, 7, 0))
+    again = [tick(tick_state, utc(2026, 12, 15, h, m)) for h, m in ((7, 15), (12, 0), (22, 45))]
+    next_day = tick(tick_state, utc(2026, 12, 16, 7, 0))
+
+    assert served(first) == {1}
+    assert all(b.sent == [] for b in again)
+    assert served(next_day) == {1}
+    assert last_day(tick_state, 1) == date(2026, 12, 16)
+    assert builds.calls == ["ai", "ai"]  # one build per server day
+
+
+def test_tick_tokyo_morning_uses_the_tokyo_day(tick_state, builds):
+    subscribe(tick_state, 1, tz="Asia/Tokyo")
+
+    before = tick(tick_state, utc(2026, 12, 15, 22, 45))  # 07:45 JST Dec 16
+    at = tick(tick_state, utc(2026, 12, 15, 23, 0))  # 08:00 JST Dec 16
+
+    assert before.sent == []
+    assert served(at) == {1}
+    assert last_day(tick_state, 1) == date(2026, 12, 16)
+
+
+def test_tick_catches_up_after_downtime_within_the_day(tick_state, builds):
+    subscribe(tick_state, 1)  # 08:00
+    subscribe(tick_state, 2, at="09:30")
+    subscribe(tick_state, 3, at="18:00")  # not yet
+
+    bot = tick(tick_state, utc(2026, 12, 15, 10, 0))  # first tick after a restart: 11:00 Paris
+
+    assert served(bot) == {1, 2}
+    assert last_day(tick_state, 3) is None
+
+
+def test_tick_skips_paused_users_without_building(tick_state, builds):
+    subscribe(tick_state, 1, paused=True)
+
+    bot = tick(tick_state, utc(2026, 12, 15, 9, 0))
+
+    assert bot.sent == [] and builds.calls == []
+    assert last_day(tick_state, 1) is None
+
+
+def test_tick_paused_user_is_skipped_but_others_served(tick_state, builds):
+    subscribe(tick_state, 1, paused=True)
+    subscribe(tick_state, 2)
+
+    assert served(tick(tick_state, utc(2026, 12, 15, 9, 0))) == {2}
+
+
+def test_tick_resumed_user_is_served_again(tick_state, builds):
+    subscribe(tick_state, 1, paused=True)
+    tick(tick_state, utc(2026, 12, 15, 9, 0))
+
+    pipeline.save_paused(tick_state.db_path, 1, False, NOW)
+
+    assert served(tick(tick_state, utc(2026, 12, 15, 9, 15))) == {1}
+
+
+def test_tick_skips_a_topic_the_chat_already_has(tick_state, builds, seed_conn):
+    """Chat 1 got the AI digest by /digest this morning: the tick sends it Science only, and counts the day."""
+    for chat in (1, 2):
+        subscribe(tick_state, chat, "ai", "science")
+    subscribe(tick_state, 3, "ai")
+    seed_digest(seed_conn, topic="ai", created_at=utc(2026, 12, 15, 6, 0))
+    story_id = pipeline.find_today_digest(tick_state.db_path, "ai", utc(2026, 12, 15, 6, 0), PARIS).stories[0].id
+    pipeline.record_story_messages(tick_state.db_path, [(1, 10, story_id), (3, 11, story_id)], utc(2026, 12, 15, 6, 5))
+
+    bot = tick(tick_state, utc(2026, 12, 15, 7, 0))
+
+    assert topics_sent(bot, 1) == ["science"]
+    assert topics_sent(bot, 2) == ["ai", "science"]
+    assert topics_sent(bot, 3) == []
+    assert [last_day(tick_state, c) for c in (1, 2, 3)] == [DEC15] * 3
+
+
+def test_tick_writes_the_deliveries_once_at_the_end(tick_state, builds, monkeypatch):
+    for chat in (1, 2):
+        subscribe(tick_state, chat, "ai", "science")
+    calls, during = [], []
+    real = pipeline.mark_delivered
+
+    def spy(db_path, deliveries):
+        calls.append(list(deliveries))
+        real(db_path, deliveries)
+
+    class Watcher(StubBot):
+        async def send_message(self, chat_id=None, text=None, **kwargs):
+            during.append(pipeline.get_user(tick_state.db_path, chat_id).last_digest_on)
+            return await super().send_message(chat_id, text, **kwargs)
+
+    monkeypatch.setattr(app.pipeline, "mark_delivered", spy)
+
+    tick(tick_state, utc(2026, 12, 15, 7, 0), Watcher())
+
+    assert calls == [[(1, DEC15), (2, DEC15)]]
+    assert during and set(during) == {None}  # nothing recorded while sending
+
+
+def test_tick_crash_mid_run_resends_only_the_missing_topics(tick_state, builds):
+    for chat in (1, 2):
+        subscribe(tick_state, chat, "ai", "science")
+
+    class CrashOnScience(StubBot):
+        crashed = False
+
+        async def send_message(self, chat_id=None, text=None, **kwargs):
+            if text.startswith("<b>Science</b>") and not self.crashed:
+                self.crashed = True
+                raise Crash
+            return await super().send_message(chat_id, text, **kwargs)
+
+    first = CrashOnScience()
+    with pytest.raises(Crash):
+        tick(tick_state, utc(2026, 12, 15, 7, 0), first)
+
+    assert topics_sent(first, 1) == ["ai"] and topics_sent(first, 2) == ["ai"]
+    assert last_day(tick_state, 1) is None and last_day(tick_state, 2) is None
+    assert tick_state.sending == set() and not tick_state.delivery_lock.locked()
+
+    second = tick(tick_state, utc(2026, 12, 15, 7, 15))
+
+    assert topics_sent(second, 1) == ["science"] and topics_sent(second, 2) == ["science"]
+    assert last_day(tick_state, 1) == DEC15 and last_day(tick_state, 2) == DEC15
+    assert sorted(builds.calls) == ["ai", "science"]
+
+
+def test_tick_skipped_while_the_previous_tick_still_runs(tick_state, builds, caplog):
+    subscribe(tick_state, 1)
+    tick_state.clock.now = utc(2026, 12, 15, 7, 0)
+    bot = StubBot()
+
+    async def scenario():
+        async with tick_state.delivery_lock:
+            await app.digest_job(make_context(bot, tick_state))
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        run(scenario())
+
+    assert bot.sent == [] and builds.calls == []
+    assert "still sending" in caplog.text
+    assert last_day(tick_state, 1) is None
+
+
+def test_tick_overlapping_ticks_send_once(tick_state, builds):
+    subscribe(tick_state, 1)
+    tick_state.clock.now = utc(2026, 12, 15, 7, 0)
+    bot = GatedBot(held_chat=1)
+
+    async def scenario():
+        bot.entered, bot.release = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(app.digest_job(make_context(bot, tick_state)))
+        await asyncio.wait_for(bot.entered.wait(), 5)
+        await app.digest_job(make_context(bot, tick_state))  # returns at once: skipped
+        bot.release.set()
+        await first
+
+    run(scenario())
+
+    assert topics_sent(bot, 1) == ["ai"]
+    assert not tick_state.delivery_lock.locked()
+
+
+def test_idle_tick_builds_nothing_and_logs_quietly(tick_state, builds, caplog):
+    subscribe(tick_state, 1)
+
+    with caplog.at_level(logging.INFO, logger="briefly.bot.app"):
+        bot = tick(tick_state, utc(2026, 12, 15, 6, 0))  # 07:00 Paris: nobody due
+
+    assert bot.sent == [] and builds.calls == []
+    assert "digest tick" not in caplog.text and "no recipients" not in caplog.text
+
+
+# previous-day fallback before DIGEST_EARLIEST_BUILD_TIME
+
+
+def test_tick_before_the_earliest_build_time_sends_the_previous_days_digest(tick_state, builds, seed_conn):
+    seed_digest(seed_conn, topic="ai", created_at=NOW)  # Monday's digest
+    subscribe(tick_state, 1, tz="Asia/Tokyo")
+
+    bot = tick(tick_state, utc(2026, 12, 14, 23, 0))  # 08:00 JST Tuesday = 00:00 Paris Tuesday
+
+    assert builds.calls == []
+    assert bot.texts(1)[0].startswith("<b>AI &amp; Tech</b> · Monday 14 December")
+    assert last_day(tick_state, 1) == DEC15  # Tokyo's day
+
+
+def test_tick_before_the_earliest_build_time_without_a_previous_digest_builds(tick_state, builds):
+    subscribe(tick_state, 1, tz="Asia/Tokyo")
+
+    bot = tick(tick_state, utc(2026, 12, 14, 23, 0))
+
+    assert builds.calls == ["ai"]
+    assert bot.texts(1)[0].startswith("<b>AI &amp; Tech</b> · Tuesday 15 December")
+
+
+def test_tick_at_the_earliest_build_time_builds_todays(tick_state, builds, seed_conn):
+    seed_digest(seed_conn, topic="ai", created_at=NOW)
+    subscribe(tick_state, 1, tz="Asia/Tokyo")
+
+    bot = tick(tick_state, utc(2026, 12, 15, 4, 0))  # 05:00 Paris, 13:00 JST
+
+    assert builds.calls == ["ai"]
+    assert bot.texts(1)[0].startswith("<b>AI &amp; Tech</b> · Tuesday 15 December")
+
+
+def test_tick_prefers_todays_digest_even_before_the_earliest_build_time(tick_state, builds, seed_conn):
+    seed_digest(seed_conn, topic="ai", created_at=NOW)
+    seed_digest(seed_conn, topic="ai", created_at=utc(2026, 12, 14, 23, 30))  # 00:30 Paris Tuesday
+    subscribe(tick_state, 1, tz="Asia/Tokyo")
+
+    bot = tick(tick_state, utc(2026, 12, 15, 0, 0))  # 01:00 Paris
+
+    assert builds.calls == []
+    assert bot.texts(1)[0].startswith("<b>AI &amp; Tech</b> · Tuesday 15 December")
+
+
+def test_digest_command_before_the_earliest_build_time_builds_todays(tick_state, builds, seed_conn):
+    """Only the scheduled tick falls back: /digest always means today's."""
+    seed_digest(seed_conn, topic="ai", created_at=NOW)
+    subscribe(tick_state, CHAT)
+    tick_state.clock.now = utc(2026, 12, 14, 23, 30)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, tick_state, args=["ai"])))
+
+    assert builds.calls == ["ai"]
+
+
+# failed scheduled builds
+
+
+def test_failed_build_is_pending_and_nobody_is_marked(tick_state, builds):
+    subscribe(tick_state, 1)
+    builds.failing = {"ai"}
+
+    bot = tick(tick_state, utc(2026, 12, 15, 7, 0))
+
+    assert bot.sent == []
+    pending = tick_state.pending[(DEC15, "ai")]
+    assert (pending.chats, pending.failures) == ({1}, 1)
+    assert last_day(tick_state, 1) is None
+
+
+def test_failed_build_is_retried_next_tick_for_the_owed_chats_only(tick_state, builds):
+    subscribe(tick_state, 1, "ai", "science")
+    subscribe(tick_state, 3, "science")
+    builds.failing = {"ai"}
+
+    first = tick(tick_state, utc(2026, 12, 15, 7, 0))
+
+    assert topics_sent(first, 1) == ["science"] and topics_sent(first, 3) == ["science"]
+    assert last_day(tick_state, 1) == DEC15  # got some of its topics: owed only the failed one
+    assert tick_state.pending[(DEC15, "ai")].chats == {1}
+
+    builds.failing = set()
+    second = tick(tick_state, utc(2026, 12, 15, 7, 15))
+
+    assert topics_sent(second, 1) == ["ai"]
+    assert second.texts(3) == []
+    assert tick_state.pending == {}
+
+
+def test_failed_build_success_clears_the_pending_entry(tick_state, builds):
+    subscribe(tick_state, 1)
+    builds.failing = {"ai"}
+    tick(tick_state, utc(2026, 12, 15, 7, 0))
+    builds.failing = set()
+
+    bot = tick(tick_state, utc(2026, 12, 15, 7, 15))
+
+    assert topics_sent(bot, 1) == ["ai"]
+    assert tick_state.pending == {}
+    assert last_day(tick_state, 1) == DEC15
+
+
+def test_failed_build_pending_chat_since_paused_is_not_retried(tick_state, builds):
+    subscribe(tick_state, 1, "ai", "science")
+    builds.failing = {"ai"}
+    tick(tick_state, utc(2026, 12, 15, 7, 0))
+    pipeline.save_paused(tick_state.db_path, 1, True, NOW)
+    builds.failing = set()
+
+    bot = tick(tick_state, utc(2026, 12, 15, 7, 15))
+
+    assert bot.sent == [] and builds.calls.count("ai") == 1
+    assert tick_state.pending == {}
+
+
+def test_failed_build_gives_up_with_a_note_to_reachable_chats_only(tick_state, builds):
+    for chat in (1, 2, 3, 4):
+        subscribe(tick_state, chat)
+    builds.failing = {"ai"}
+    ticks = [utc(2026, 12, 15, 7, 0) + timedelta(minutes=15 * k) for k in range(config.DIGEST_BUILD_RETRY_TICKS)]
+
+    bots = [tick(tick_state, ticks[0])]
+    pipeline.save_paused(tick_state.db_path, 2, True, NOW)
+    tick_state.forgotten.add(3)
+    pipeline.deactivate_user(tick_state.db_path, 4)
+    bots += [tick(tick_state, at) for at in ticks[1:]]
+
+    assert all(b.sent == [] for b in bots[:-1])
+    note = app.build_failed_text(AI)
+    assert [(c, t) for c, t, _ in bots[-1].sent] == [(1, note)]
+    assert "/digest ai" in note
+    assert tick_state.pending == {}
+    assert last_day(tick_state, 1) == DEC15
+    assert [last_day(tick_state, c) for c in (2, 4)] == [None, None]
+
+
+def test_failed_build_gives_up_only_once(tick_state, builds):
+    subscribe(tick_state, 1)
+    builds.failing = {"ai"}
+    for k in range(config.DIGEST_BUILD_RETRY_TICKS):
+        tick(tick_state, utc(2026, 12, 15, 7, 0) + timedelta(minutes=15 * k))
+
+    later = tick(tick_state, utc(2026, 12, 15, 9, 0))
+
+    assert later.sent == []
+    assert tick_state.pending == {}
+
+
+def test_give_up_in_the_same_tick_still_delivers_a_later_topic(tick_state, builds):
+    subscribe(tick_state, 1, "ai", "science")
+    builds.failing = {"ai", "science"}
+    ticks = [utc(2026, 12, 15, 7, 0) + timedelta(minutes=15 * k) for k in range(config.DIGEST_BUILD_RETRY_TICKS)]
+    for at in ticks[:-1]:
+        tick(tick_state, at)
+    builds.failing = {"ai"}
+
+    bot = tick(tick_state, ticks[-1])
+
+    assert bot.texts(1)[0] == app.build_failed_text(AI)
+    assert topics_sent(bot, 1) == ["science"]
+    assert last_day(tick_state, 1) == DEC15
+    assert tick_state.pending == {}
+
+
+def test_user_due_late_in_a_retry_run_gets_their_own_attempts(tick_state, builds):
+    subscribe(tick_state, 1)  # 08:00 Paris: four attempts, 08:00 to 08:45
+    subscribe(tick_state, 2, at="08:45")  # due only at the last of chat 1's attempts
+    builds.failing = {"ai"}
+    ticks = [utc(2026, 12, 15, 7, 0) + timedelta(minutes=15 * k) for k in range(config.DIGEST_BUILD_RETRY_TICKS)]
+    last = [tick(tick_state, at) for at in ticks][-1]
+    builds.failing = set()  # Gemini is back at 09:00
+
+    recovered = tick(tick_state, ticks[-1] + timedelta(minutes=15))
+
+    assert last.texts(1) == [app.build_failed_text(AI)]  # chat 1 had its four tries
+    assert last.texts(2) == []  # chat 2 had one: not given up yet
+    assert topics_sent(recovered, 2) == ["ai"]
+
+
+def test_failed_build_retry_ticks_follow_the_config(tick_state, builds, monkeypatch):
+    monkeypatch.setattr(config, "DIGEST_BUILD_RETRY_TICKS", 2)
+    subscribe(tick_state, 1)
+    builds.failing = {"ai"}
+
+    first = tick(tick_state, utc(2026, 12, 15, 7, 0))
+    second = tick(tick_state, utc(2026, 12, 15, 7, 15))
+
+    assert first.sent == []
+    assert second.texts(1) == [app.build_failed_text(AI)]
+
+
+def test_expire_pending_at_the_day_change_notes_reachable_chats(tick_state, builds):
+    subscribe(tick_state, 1)
+    subscribe(tick_state, 2, paused=True)
+    subscribe(tick_state, 3)
+    pipeline.deactivate_user(tick_state.db_path, 3)
+    monday = date(2026, 12, 14)
+    tick_state.pending[(monday, "ai")] = PendingTopic(chats={1, 2, 3, 5}, failures=2)
+    tick_state.pending[(monday, "gone")] = PendingTopic(chats={1}, failures=1)  # topic since removed
+
+    bot = tick(tick_state, utc(2026, 12, 15, 6, 0))  # Tuesday 07:00 Paris: nobody due yet
+
+    assert [(c, t) for c, t, _ in bot.sent] == [(1, app.build_failed_text(AI))]
+    assert tick_state.pending == {}
+    assert builds.calls == []
+
+
+def test_expire_pending_same_day_keeps_the_entry(tick_state, builds):
+    tick_state.pending[(DEC15, "ai")] = PendingTopic(chats={1}, failures=1)
+
+    run(app._expire_pending(StubBot(), tick_state, DEC15))
+
+    assert (DEC15, "ai") in tick_state.pending
+
+
+def test_expire_pending_skips_forgotten_chats(tick_state):
+    subscribe(tick_state, 1)
+    tick_state.forgotten.add(1)
+    tick_state.pending[(date(2026, 12, 14), "ai")] = PendingTopic(chats={1}, failures=1)
+    bot = StubBot()
+
+    run(app._expire_pending(bot, tick_state, DEC15))
+
+    assert bot.sent == [] and tick_state.pending == {}
+
+
+# new users: today skipped once their (default) time has passed
+
+
+def test_gate_new_user_after_the_default_time_skips_today(tick_state, builds):
+    bot = StubBot()
+    tick_state.clock.now = utc(2026, 12, 15, 10, 0)  # 11:00 Paris
+
+    assert passes(tick_state, make_update(bot, "hello", chat_id=NEWCOMER), bot)
+
+    assert last_day(tick_state, NEWCOMER) == DEC15
+    assert tick(tick_state, utc(2026, 12, 15, 10, 15)).sent == []
+
+
+def test_gate_new_user_before_the_default_time_gets_todays(tick_state, builds):
+    bot = StubBot()
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)  # 07:00 Paris
+
+    assert passes(tick_state, make_update(bot, "hello", chat_id=NEWCOMER), bot)
+
+    assert last_day(tick_state, NEWCOMER) is None
+    assert served(tick(tick_state, utc(2026, 12, 15, 7, 0))) == {NEWCOMER}
+
+
+def test_gate_existing_user_keeps_their_delivery_record(tick_state):
+    subscribe(tick_state, 1)
+    bot = StubBot()
+    tick_state.clock.now = utc(2026, 12, 15, 10, 0)
+
+    assert passes(tick_state, make_update(bot, "hello", chat_id=1), bot)
+
+    assert last_day(tick_state, 1) is None
+
+
+# send_topic
+
+
+def outgoing():
+    return [OutgoingMessage("<b>AI &amp; Tech</b> · header"), OutgoingMessage("story")]
+
+
+def test_send_topic_calls_on_delivered_for_successful_chats_only(state):
+    bot = StubBot(fail_for={2: Forbidden("blocked"), 3: RuntimeError("network")})
+    delivered = []
+
+    async def record(chat_id):
+        delivered.append(chat_id)
+
+    result = run(app.send_topic(bot, state, AI, outgoing(), [1, 2, 3, 4], on_delivered=record))
+
+    assert result == [1, 4]
+    assert delivered == [1, 4]
+
+
+def test_send_topic_skips_chats_being_sent_and_forgotten_chats(state):
+    state.sending.add(2)
+    state.forgotten.add(3)
+    bot = StubBot()
+
+    result = run(app.send_topic(bot, state, AI, outgoing(), [1, 2, 3]))
+
+    assert result == [1]
+    assert set(bot.send_attempts) == {1}
+    assert state.sending == {2}  # another send's chat: left alone
+
+
+def test_send_topic_marks_the_chat_as_sending_while_it_sends(state):
+    seen = []
+
+    class Watcher(StubBot):
+        async def send_message(self, chat_id=None, text=None, **kwargs):
+            seen.append(set(state.sending))
+            return await super().send_message(chat_id, text, **kwargs)
+
+    run(app.send_topic(Watcher(), state, AI, outgoing(), [1, 2]))
+
+    assert seen == [{1}, {1}, {2}, {2}]
+    assert state.sending == set()
+
+
+@pytest.mark.parametrize("error", [None, Forbidden("blocked"), RuntimeError("network"), TelegramError("x")])
+def test_send_topic_always_clears_sending(state, error):
+    bot = StubBot(fail_for={1: error} if error else None)
+
+    run(app.send_topic(bot, state, AI, outgoing(), [1]))
+
+    assert state.sending == set()
+
+
+def test_send_topic_cancelled_mid_send_clears_sending(state):
+    bot = GatedBot(held_chat=1)
+
+    async def scenario():
+        bot.entered, bot.release = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(app.send_topic(bot, state, AI, outgoing(), [1]))
+        await asyncio.wait_for(bot.entered.wait(), 5)
+        during = set(state.sending)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return during
+
+    assert run(scenario()) == {1}
+    assert state.sending == set()
+
+
+def test_send_topic_on_delivered_runs_after_sending_is_cleared(state):
+    seen = []
+
+    async def record(chat_id):
+        seen.append(chat_id in state.sending)
+
+    run(app.send_topic(StubBot(), state, AI, outgoing(), [1], on_delivered=record))
+
+    assert seen == [False]
+
+
+# /digest and the daily record
+
+
+def test_digest_command_without_args_records_todays_delivery(tick_state, builds):
+    subscribe(tick_state, CHAT, "ai")
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)  # 07:00 Paris, before the 08:00 delivery
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, tick_state)))
+
+    assert topics_sent(bot, CHAT) == ["ai"]
+    assert last_day(tick_state, CHAT) == DEC15
+    assert tick(tick_state, utc(2026, 12, 15, 7, 0)).sent == []  # the 08:00 tick doesn't resend
+
+
+def test_digest_command_records_the_users_local_day(tick_state, builds):
+    subscribe(tick_state, CHAT, "ai", tz="Asia/Tokyo")
+    tick_state.clock.now = utc(2026, 12, 15, 20, 0)  # 21:00 Paris Tuesday, 05:00 JST Wednesday
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, tick_state)))
+
+    assert last_day(tick_state, CHAT) == date(2026, 12, 16)
+
+
+def test_digest_command_with_a_topic_does_not_record(tick_state, builds):
+    subscribe(tick_state, CHAT, "ai", "science")
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, tick_state, args=["ai"])))
+
+    assert last_day(tick_state, CHAT) is None
+    later = tick(tick_state, utc(2026, 12, 15, 7, 0))
+    assert topics_sent(later, CHAT) == ["science"]  # AI already there: only the missing topic
+
+
+def test_digest_command_not_received_does_not_record(tick_state, builds):
+    subscribe(tick_state, CHAT, "ai")
+    builds.failing = {"ai"}
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, tick_state)))
+
+    assert last_day(tick_state, CHAT) is None
+
+
+def test_digest_command_record_failure_is_only_logged(tick_state, builds, monkeypatch, caplog):
+    subscribe(tick_state, CHAT, "ai")
+
+    def fail(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(app.pipeline, "mark_delivered", fail)
+    bot = StubBot()
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.digest_command(make_update(bot, "/digest"), make_context(bot, tick_state)))
+
+    assert topics_sent(bot, CHAT) == ["ai"]
+    assert "could not record the /digest delivery" in caplog.text
+
+
+def test_digest_command_while_the_tick_sends_to_the_chat(tick_state, builds):
+    subscribe(tick_state, CHAT, "ai")
+    tick_state.sending.add(CHAT)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, tick_state)))
+
+    assert bot.texts() == ["Your daily digest is being sent right now."]
+    assert builds.calls == []
+
+
+# /time
+
+
+def reply_of(bot):
+    assert len(bot.sent) == 1
+    return bot.sent[0][1]
+
+
+def command(state, name, *args, bot=None):
+    bot = bot or StubBot()
+    handler = getattr(app, f"{name}_command")
+    text = " ".join((f"/{name}", *args))
+    run(handler(make_update(bot, text), make_context(bot, state, args=list(args))))
+    return bot
+
+
+def test_time_without_args_shows_the_time_zone_and_status(tick_state):
+    subscribe(tick_state, CHAT)
+    tick_state.clock.now = utc(2026, 12, 15, 5, 0)  # 06:00 Paris
+
+    text = reply_of(command(tick_state, "time"))
+
+    assert text.startswith("Your daily digest arrives at 08:00 (Europe/Paris): next one today at 08:00.")
+    assert "/time 07:30" in text and "07:05 means 07:15" in text
+
+
+def test_time_without_args_for_a_missing_user_registers_them_skipping_today(tick_state):
+    """A /forget just before: the row is recreated, and at 11:00 today's delivery is skipped."""
+    text = reply_of(command(tick_state, "time"))  # NOW: 11:00 Paris, no user row
+
+    assert user_of(tick_state, CHAT) is not None
+    assert last_day(tick_state, CHAT) == date(2026, 12, 14)
+    assert "next one tomorrow at 08:00" in text
+
+
+@pytest.mark.parametrize("value", ["25:00", "24:00", "7h30", "noon", "7:5"])
+def test_time_invalid_value_is_refused_and_nothing_saved(tick_state, value):
+    subscribe(tick_state, CHAT)
+
+    text = reply_of(command(tick_state, "time", value))
+
+    assert text == "Please give a time between 00:00 and 23:59, e.g. /time 07:30."
+    assert user_of(tick_state, CHAT).digest_time is None
+
+
+def test_time_sets_the_time_and_mentions_the_rounding(tick_state):
+    subscribe(tick_state, CHAT)
+    tick_state.clock.now = utc(2026, 12, 15, 4, 0)  # 05:00 Paris
+
+    text = reply_of(command(tick_state, "time", "6:05"))
+
+    assert user_of(tick_state, CHAT).digest_time == "06:05"
+    assert text.startswith("Done: your daily digest now arrives at 06:05 (Europe/Paris): next one today at 06:05.")
+    assert "06:05 means 06:15" in text
+
+
+def test_time_on_a_tick_has_no_rounding_note(tick_state):
+    subscribe(tick_state, CHAT)
+
+    text = reply_of(command(tick_state, "time", "07:30"))
+
+    assert user_of(tick_state, CHAT).digest_time == "07:30"
+    assert "means" not in text
+
+
+def test_time_after_the_last_tick_says_23_45(tick_state):
+    subscribe(tick_state, CHAT)
+
+    text = reply_of(command(tick_state, "time", "23:50"))
+
+    assert "23:50 means 23:45" in text
+
+
+def test_time_already_passed_today_says_it_arrives_now(tick_state):
+    subscribe(tick_state, CHAT)  # never delivered; NOW is 11:00 Paris
+
+    text = reply_of(command(tick_state, "time", "10:00"))
+
+    assert "today's digest arrives within 15 minutes" in text
+
+
+def test_time_in_the_users_timezone(tick_state):
+    subscribe(tick_state, CHAT, tz="Asia/Tokyo")
+
+    text = reply_of(command(tick_state, "time", "07:00"))
+
+    assert "07:00 (Asia/Tokyo)" in text
+
+
+def test_time_while_paused_reminds_to_resume(tick_state):
+    subscribe(tick_state, CHAT, paused=True)
+
+    text = reply_of(command(tick_state, "time", "07:30"))
+
+    assert "paused (send /resume to restart it)" in text
+    assert text.endswith("Your digest is paused: send /resume to get it again.")
+
+
+def test_time_creates_a_missing_user(tick_state):
+    command(tick_state, "time", "07:30")
+
+    assert user_of(tick_state, CHAT).digest_time == "07:30"
+
+
+# /timezone and the tz: buttons
+
+
+def test_timezone_without_args_shows_the_zone_and_example_buttons(tick_state):
+    subscribe(tick_state, CHAT)
+
+    bot = command(tick_state, "timezone")
+
+    text, kwargs = bot.sent[0][1], bot.sent[0][2]
+    assert text.startswith("Your timezone is Europe/Paris: the digest arrives at 08:00 local time.")
+    assert buttons(kwargs["reply_markup"]) == [(name, f"tz:{name}") for name in config.TIMEZONE_EXAMPLES]
+
+
+def test_timezone_buttons_fit_the_callback_limit():
+    assert all(len(data.encode()) <= 64 for _, data in buttons(app.timezone_keyboard()))
+
+
+@pytest.mark.parametrize("typed", ["Europe/London", "europe/london", "EUROPE/LONDON"])
+def test_timezone_sets_the_canonical_name(tick_state, typed):
+    subscribe(tick_state, CHAT)
+
+    text = reply_of(command(tick_state, "timezone", typed))
+
+    assert user_of(tick_state, CHAT).timezone == "Europe/London"
+    assert text.startswith("Done: your timezone is Europe/London, the digest arrives at 08:00:")
+
+
+@pytest.mark.parametrize("typed", ["Mars/Olympus", "London", "../../etc/passwd", "Factory"])
+def test_timezone_unknown_name_is_refused_and_nothing_saved(tick_state, typed):
+    subscribe(tick_state, CHAT)
+
+    text = reply_of(command(tick_state, "timezone", typed))
+
+    assert text.startswith("I don't know that timezone.")
+    assert user_of(tick_state, CHAT).timezone is None
+
+
+def test_timezone_moving_east_after_todays_digest_is_not_resent(tick_state, builds):
+    subscribe(tick_state, CHAT)
+    tick(tick_state, utc(2026, 12, 15, 7, 0))  # Paris delivery, Tuesday
+    tick_state.clock.now = utc(2026, 12, 15, 19, 0)  # 20:00 Paris = 04:00 JST Wednesday
+
+    command(tick_state, "timezone", "Asia/Tokyo")
+
+    assert last_day(tick_state, CHAT) == date(2026, 12, 16)
+    assert tick(tick_state, utc(2026, 12, 15, 23, 0)).sent == []  # 08:00 JST Wednesday: already counted
+
+
+def test_timezone_button_sets_it_and_edits_the_message(tick_state):
+    subscribe(tick_state, CHAT)
+    bot = StubBot()
+
+    run(app.timezone_callback(make_callback(bot, "tz:Asia/Tokyo"), make_context(bot, tick_state)))
+
+    assert user_of(tick_state, CHAT).timezone == "Asia/Tokyo"
+    assert bot.answers == [("cb1", None, False)]
+    assert len(bot.edits) == 1 and bot.edits[0][0].startswith("Done: your timezone is Asia/Tokyo")
+
+
+def test_timezone_button_with_tampered_case_saves_the_canonical_name(tick_state):
+    subscribe(tick_state, CHAT)
+    bot = StubBot()
+
+    run(app.timezone_callback(make_callback(bot, "tz:asia/TOKYO"), make_context(bot, tick_state)))
+
+    assert user_of(tick_state, CHAT).timezone == "Asia/Tokyo"
+
+
+@pytest.mark.parametrize("data", ["tz:", "tz:Mars/Olympus", "tz:../../etc/passwd", "tz:Factory"])
+def test_timezone_button_unknown_or_tampered_is_answered_silently(tick_state, data):
+    subscribe(tick_state, CHAT)
+    bot = StubBot()
+
+    run(app.timezone_callback(make_callback(bot, data), make_context(bot, tick_state)))
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.edits == [] and bot.sent == []
+    assert user_of(tick_state, CHAT).timezone is None
+
+
+def test_timezone_button_edit_failure_is_only_logged(tick_state, caplog):
+    subscribe(tick_state, CHAT)
+    bot = StubBot(edit_error=BadRequest("Message is not modified"))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        run(app.timezone_callback(make_callback(bot, "tz:Asia/Tokyo"), make_context(bot, tick_state)))
+
+    assert user_of(tick_state, CHAT).timezone == "Asia/Tokyo"
+    assert "could not edit the confirmation message" in caplog.text
+
+
+# /pause and /resume
+
+
+def test_pause_saves_and_confirms(tick_state):
+    subscribe(tick_state, CHAT)
+
+    assert reply_of(command(tick_state, "pause")) == app.PAUSED_TEXT
+    assert user_of(tick_state, CHAT).paused is True
+
+
+def test_pause_creates_a_missing_user(tick_state):
+    command(tick_state, "pause")
+
+    assert user_of(tick_state, CHAT).paused is True
+
+
+def test_resume_saves_and_shows_the_status(tick_state):
+    subscribe(tick_state, CHAT, paused=True)
+    tick_state.clock.now = utc(2026, 12, 15, 5, 0)  # 06:00 Paris
+
+    text = reply_of(command(tick_state, "resume"))
+
+    assert user_of(tick_state, CHAT).paused is False
+    assert text == "Daily digest resumed, at 08:00 (Europe/Paris): next one today at 08:00. Send /pause to stop it again."
+
+
+def test_resume_after_the_time_says_it_arrives_now(tick_state):
+    subscribe(tick_state, CHAT, paused=True)
+
+    text = reply_of(command(tick_state, "resume"))  # 11:00 Paris, not delivered today
+
+    assert "today's digest arrives within 15 minutes" in text
+
+
+# /privacy
+
+
+def test_privacy_text_states_retention_third_parties_and_forget(tick_state, monkeypatch):
+    monkeypatch.setattr(config, "LOG_RETENTION_DAYS", 11)
+    monkeypatch.setattr(config, "CHAT_TURN_RETENTION_DAYS", 23)
+
+    bot = command(tick_state, "privacy")
+
+    text, kwargs = bot.sent[0][1], bot.sent[0][2]
+    assert kwargs["parse_mode"] == ParseMode.HTML
+    assert "kept for 11 days" in text
+    assert "deleted after 23 days" in text
+    assert "Gemini" in text and "Tavily" in text
+    assert "/forget" in text and "in the database" in text
+
+
+# /forget
+
+
+def forget_tap(state, data, bot=None):
+    bot = bot or StubBot()
+    run(app.forget_callback(make_callback(bot, data), make_context(bot, state)))
+    return bot
+
+
+@pytest.fixture
+def chat_history(tick_state, seed_conn):
+    """CHAT and chat 5 each have a user row, a story message and a question/answer exchange."""
+    subscribe(tick_state, CHAT)
+    subscribe(tick_state, 5)
+    story_id = map_story(tick_state, seed_conn, message_id=77, chat_id=CHAT)
+    pipeline.record_story_messages(tick_state.db_path, [(5, 77, story_id)], NOW)
+    for chat in (CHAT, 5):
+        pipeline.record_chat_exchange(
+            tick_state.db_path, chat_id=chat, story_id=story_id, question="Why?", question_message_id=501,
+            answer="Because.", answer_message_ids=[1001], asked_at=NOW, answered_at=NOW,
+        )
+    return story_id
+
+
+def rows(state, table, chat_id):
+    with pipeline.open_db(state.db_path) as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE chat_id = ?", (chat_id,)).fetchone()[0]
+
+
+def test_forget_command_asks_for_confirmation(tick_state):
+    bot = command(tick_state, "forget")
+
+    text, kwargs = bot.sent[0][1], bot.sent[0][2]
+    assert text == app.FORGET_CONFIRM
+    assert [data for _, data in buttons(kwargs["reply_markup"])] == ["forget:yes", "forget:no"]
+
+
+def test_forget_no_keeps_everything(tick_state, chat_history):
+    bot = forget_tap(tick_state, "forget:no")
+
+    assert bot.answers == [("cb1", None, False)]
+    assert [text for text, _ in bot.edits] == [app.FORGET_CANCELLED]
+    assert user_of(tick_state, CHAT) is not None
+    assert rows(tick_state, "chat_turns", CHAT) == 2
+    assert tick_state.forgotten == set()
+
+
+@pytest.mark.parametrize("data", ["forget:maybe", "forget:", "forget:YES"])
+def test_forget_tampered_data_is_answered_and_deletes_nothing(tick_state, chat_history, data):
+    bot = forget_tap(tick_state, data)
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.edits == []
+    assert user_of(tick_state, CHAT) is not None
+    assert tick_state.forgotten == set()
+
+
+def test_forget_yes_deletes_the_chats_data_and_state(tick_state, chat_history):
+    tick_state.seen[CHAT] = NOW
+    tick_state.turned_away.add(CHAT)
+    tick_state.chat_locks[CHAT] = asyncio.Lock()  # idle
+    tick_state.chat_waiting[CHAT] = 0
+    tick_state.pending[(DEC15, "ai")] = PendingTopic(chats={CHAT, 5}, failures=1)
+
+    bot = forget_tap(tick_state, "forget:yes")
+
+    assert user_of(tick_state, CHAT) is None
+    assert rows(tick_state, "story_messages", CHAT) == 0 and rows(tick_state, "chat_turns", CHAT) == 0
+    assert tick_state.forgotten == {CHAT}
+    assert CHAT not in tick_state.seen and CHAT not in tick_state.turned_away
+    assert CHAT not in tick_state.chat_locks and CHAT not in tick_state.chat_waiting
+    assert tick_state.pending[(DEC15, "ai")].chats == {5}
+    assert bot.answers == [("cb1", None, False)]
+    assert [text for text, _ in bot.edits] == [app.FORGOTTEN]
+
+
+def test_forget_yes_leaves_other_chats_alone(tick_state, chat_history):
+    forget_tap(tick_state, "forget:yes")
+
+    assert user_of(tick_state, 5) is not None
+    assert rows(tick_state, "story_messages", 5) == 2 and rows(tick_state, "chat_turns", 5) == 2
+
+
+def test_forget_yes_reply_to_an_old_story_message_is_not_a_story(tick_state, chat_history):
+    forget_tap(tick_state, "forget:yes")
+
+    assert pipeline.lookup_story(tick_state.db_path, CHAT, 77) is None
+
+
+@pytest.mark.parametrize("busy", ["waiting", "locked", "sending"])
+def test_forget_refused_while_the_chat_is_busy(tick_state, chat_history, busy):
+    bot = StubBot()
+
+    async def scenario():
+        lock = asyncio.Lock()
+        if busy == "waiting":
+            tick_state.chat_waiting[CHAT] = 1
+        elif busy == "locked":
+            await lock.acquire()
+            tick_state.chat_locks[CHAT] = lock
+        else:
+            tick_state.sending.add(CHAT)
+        await app.forget_callback(make_callback(bot, "forget:yes"), make_context(bot, tick_state))
+
+    run(scenario())
+
+    assert bot.answers == [("cb1", app.FORGET_BUSY, True)]
+    assert bot.edits == []
+    assert user_of(tick_state, CHAT) is not None
+    assert tick_state.forgotten == set()
+
+
+def test_forget_edit_failure_is_only_logged(tick_state, chat_history, caplog):
+    bot = StubBot(edit_error=BadRequest("Message to edit not found"))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        forget_tap(tick_state, "forget:yes", bot)
+
+    assert user_of(tick_state, CHAT) is None
+    assert "could not edit the confirmation message" in caplog.text
+
+
+def test_forgotten_chat_is_skipped_by_a_tick_that_read_it_before(tick_state, builds, monkeypatch):
+    """The tick's user list was read before the delete: the chat is still skipped."""
+    subscribe(tick_state, 1)
+    subscribe(tick_state, 2)
+    tick_state.forgotten.add(1)  # as if /forget ran after list_active_users
+
+    bot = tick(tick_state, utc(2026, 12, 15, 7, 0))
+
+    assert served(bot) == {2}
+
+
+def test_forgotten_chat_comes_back_through_the_gate(tick_state):
+    subscribe(tick_state, CHAT)
+    forget_tap(tick_state, "forget:yes")
+    bot = StubBot()
+
+    assert passes(tick_state, make_update(bot, "/start", chat_id=CHAT), bot)
+
+    assert user_of(tick_state, CHAT) is not None
+    assert CHAT not in tick_state.forgotten
+    assert tick_state.seen[CHAT] == NOW
+
+
+def test_forgotten_chat_stays_forgotten_when_the_gate_refuses_it(tick_state):
+    """Full bot: the chat can't register again, so it stays out of ticks."""
+    tick_state.max_users = 0
+    tick_state.forgotten.add(NEWCOMER)
+    bot = StubBot()
+
+    assert not passes(tick_state, make_update(bot, "hello", chat_id=NEWCOMER), bot)
+
+    assert NEWCOMER in tick_state.forgotten
+
+
+def test_build_application_registers_the_m6_commands(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+    commands = {
+        name: h.callback for h in application.handlers[0] if isinstance(h, CommandHandler) for name in h.commands
+    }
+
+    assert commands["time"] is app.time_command
+    assert commands["timezone"] is app.timezone_command
+    assert commands["pause"] is app.pause_command
+    assert commands["resume"] is app.resume_command
+    assert commands["privacy"] is app.privacy_command
+    assert commands["forget"] is app.forget_command
+
+
+def test_build_application_forget_and_tz_buttons_do_not_reach_the_picker(tmp_path):
+    application = build(tmp_path / "x.sqlite", with_jobs=False)
+    picker = next(h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler))
+    bot = StubBot()
+
+    assert not picker.check_update(make_callback(bot, "forget:yes"))
+    assert not picker.check_update(make_callback(bot, "tz:Asia/Tokyo"))
+
+
+# chat-history retention (from the ingest job)
+
+
+@pytest.fixture
+def ingest_ok(monkeypatch):
+    monkeypatch.setattr(app.pipeline, "ingest_and_index", lambda *a: pipeline.IngestReport(0, 0, 0, 0))
+
+
+@pytest.fixture
+def prunes(monkeypatch):
+    calls = []
+    real = pipeline.prune_chat_history
+
+    def spy(db_path, now, days):
+        calls.append((now, days))
+        return real(db_path, now, days)
+
+    monkeypatch.setattr(app.pipeline, "prune_chat_history", spy)
+    return calls
+
+
+def test_ingest_job_prunes_at_most_once_per_server_day(tick_state, ingest_ok, prunes):
+    context = make_context(StubBot(), tick_state)
+
+    run(app.ingest_job(context))
+    tick_state.clock.now = NOW + timedelta(hours=4)
+    run(app.ingest_job(context))
+    tick_state.clock.now = utc(2026, 12, 14, 23, 30)  # 00:30 Paris Tuesday: a new server day
+    run(app.ingest_job(context))
+
+    assert prunes == [(NOW, config.CHAT_TURN_RETENTION_DAYS), (utc(2026, 12, 14, 23, 30), config.CHAT_TURN_RETENTION_DAYS)]
+    assert tick_state.pruned_on == DEC15
+
+
+def test_ingest_job_prunes_even_after_a_failed_ingest(tick_state, prunes, monkeypatch):
+    def boom(*args):
+        raise OSError("feeds down")
+
+    monkeypatch.setattr(app.pipeline, "ingest_and_index", boom)
+
+    run(app.ingest_job(make_context(StubBot(), tick_state)))
+
+    assert len(prunes) == 1
+
+
+def test_prune_failure_is_logged_and_retried_next_run(tick_state, ingest_ok, monkeypatch, caplog):
+    calls = []
+
+    def flaky(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return (0, 0)
+
+    monkeypatch.setattr(app.pipeline, "prune_chat_history", flaky)
+    context = make_context(StubBot(), tick_state)
+
+    with caplog.at_level(logging.ERROR, logger="briefly.bot.app"):
+        run(app.ingest_job(context))
+    assert tick_state.pruned_on is None
+    run(app.ingest_job(context))
+
+    assert len(calls) == 2
+    assert tick_state.pruned_on == date(2026, 12, 14)
+    assert "pruning the chat history failed" in caplog.text
+
+
+def test_reply_to_a_pruned_story_message_is_not_a_story(tick_state, ingest_ok, seed_conn):
+    seed_digest(seed_conn)
+    story_id = pipeline.find_today_digest(tick_state.db_path, "ai", NOW, PARIS).stories[0].id
+    old = NOW - timedelta(days=config.CHAT_TURN_RETENTION_DAYS + 1)
+    pipeline.record_story_messages(tick_state.db_path, [(CHAT, 77, story_id)], old)
+    run(app.ingest_job(make_context(StubBot(), tick_state)))
+    bot = StubBot()
+
+    run(app.text_message(make_update(bot, "why?", reply_to=77), make_context(bot, tick_state)))
+
+    assert bot.texts() == [app.NOT_A_STORY]
+
+
+def test_recent_story_message_survives_the_prune(tick_state, ingest_ok, seed_conn):
+    seed_digest(seed_conn)
+    story_id = pipeline.find_today_digest(tick_state.db_path, "ai", NOW, PARIS).stories[0].id
+    recent = NOW - timedelta(days=config.CHAT_TURN_RETENTION_DAYS - 1)
+    pipeline.record_story_messages(tick_state.db_path, [(CHAT, 77, story_id)], recent)
+
+    run(app.ingest_job(make_context(StubBot(), tick_state)))
+
+    assert pipeline.lookup_story(tick_state.db_path, CHAT, 77) is not None
+
+
+# button taps the gate refuses are answered silently
+
+
+def test_allowlist_gate_refused_tap_is_answered_silently(state, touches):
+    bot = StubBot()
+
+    assert not passes(state, make_callback(bot, "t:ai", chat_id=NEWCOMER), bot)
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.sent == [] and touches == []
+
+
+def test_allowlist_gate_refused_start_still_gets_the_chat_id(state):
+    bot = StubBot()
+
+    assert not passes(state, make_update(bot, "/start", chat_id=NEWCOMER), bot)
+
+    assert bot.answers == []
+    assert bot.texts() == [f"This is a private bot. Your chat id is {NEWCOMER}."]
+
+
+def test_open_gate_turned_away_tap_is_answered_silently_without_db(open_state, touches):
+    open_state.turned_away.add(NEWCOMER)
+    bot = StubBot()
+
+    assert not passes(open_state, make_callback(bot, "t:ai", chat_id=NEWCOMER), bot)
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.sent == [] and touches == []
+
+
+def test_open_gate_turned_away_message_gets_no_answer_call(open_state, touches):
+    open_state.turned_away.add(NEWCOMER)
+    bot = StubBot()
+
+    assert not passes(open_state, make_update(bot, "hello", chat_id=NEWCOMER), bot)
+
+    assert bot.answers == [] and bot.sent == []
+
+
+def test_gate_silent_answer_failure_still_stops_the_update(state):
+    bot = StubBot(answer_error=BadRequest("Query is too old"))
+
+    assert not passes(state, make_callback(bot, "t:ai", chat_id=NEWCOMER), bot)
+
+
+# help, welcome and menu texts
+
+
+def test_help_lists_the_m6_commands(state):
+    text = app.help_text(state)
+
+    for command_name in ("/time", "/timezone", "/pause", "/resume", "/privacy", "/forget"):
+        assert command_name in text
+    assert "By default the digest arrives every day at 08:00 (Europe/Paris)" in text
+
+
+def test_welcome_points_to_time_and_timezone():
+    text = app.welcome_text()
+
+    assert "/time" in text and "/timezone" in text
+
+
+# post_init: the switch-day fix runs only on the start that adds last_digest_on
+
+
+@pytest.fixture
+def init_users_tz(monkeypatch):
+    calls = []
+    real = pipeline.init_users
+
+    def spy(db_path, admin_ids, now, tz=None):
+        calls.append(tz)
+        return real(db_path, admin_ids, now, tz)
+
+    monkeypatch.setattr(app.pipeline, "init_users", spy)
+    return calls
+
+
+def start(state):
+    spy = ClientSpy()
+    state.qdrant_factory = lambda: spy
+    try:
+        run(app.post_init(lifecycle_app(state, StubBot())))
+    finally:
+        spy.real.close()
+
+
+def test_post_init_on_an_up_to_date_database_skips_the_switch_day_fix(state, init_users_tz):
+    start(state)
+
+    assert init_users_tz == [None]
+
+
+def test_post_init_after_the_migration_marks_todays_recipients(state, init_users_tz, tmp_path):
+    path = tmp_path / "old.sqlite"
+    conn = db.connect(path)
+    conn.executescript(db.SCHEMA.split("-- Milestone 6")[0])  # M5 tables
+    conn.executescript(
+        "CREATE TABLE users (chat_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,"
+        " topics TEXT, active INTEGER NOT NULL DEFAULT 1, is_admin INTEGER NOT NULL DEFAULT 0,"
+        " digest_time TEXT, timezone TEXT);"
+    )
+    conn.commit()
+    conn.close()
+    state.db_path = path
+    raw = db.connect(path)
+    with raw:
+        for chat in (1, 2):
+            raw.execute("INSERT INTO users (chat_id, created_at, last_seen_at) VALUES (?, ?, ?)",
+                        (chat, db.to_utc_iso(NOW), db.to_utc_iso(NOW)))
+    seed_digest(raw, created_at=NOW - timedelta(hours=3))  # today's 08:00 digest (Paris)
+    story_id = db.get_latest_digest(raw, "ai").stories[0].id
+    with raw:
+        db.save_story_message(raw, chat_id=1, message_id=10, story_id=story_id, sent_at=NOW - timedelta(hours=3))
+    raw.close()
+
+    start(state)
+    second = list(init_users_tz)
+    start(state)
+
+    assert second == [PARIS]
+    assert init_users_tz == [PARIS, None]  # one time only
+    assert user_of(state, 1).last_digest_on == date(2026, 12, 14)
+    assert user_of(state, 2).last_digest_on is None
+
+
+# schedule_jobs: the tick
+
+
+def test_schedule_jobs_runs_the_tick_every_quarter_hour_from_the_next_one(tmp_path):
+    application = build(tmp_path / "x.sqlite", clock=lambda: utc(2026, 12, 15, 10, 7))
+
+    job = next(j for j in application.job_queue.jobs() if j.name == "daily-digest")
+
+    assert job.callback is app.digest_job
+    assert job.job.trigger.interval == timedelta(minutes=config.DIGEST_TICK_MINUTES)
+    assert job.job.trigger.start_date == utc(2026, 12, 15, 10, 15)

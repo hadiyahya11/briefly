@@ -70,10 +70,29 @@ DIGEST_ARTICLE_CHARS = 3000  # per-article text budget in the digest prompt
 # Articles of one story sent to the LLM (one per source first, then the most
 # recent): bounds the prompt when a big story has many near-identical pieces.
 DIGEST_MAX_ARTICLES_PER_STORY = 6
-DIGEST_TIMEZONE = "Europe/Paris"  # when the daily digest is sent, and what "today" means for /digest
+# The server's day: a digest is built once per topic and *Paris* day, and
+# shared by every user whatever their timezone (see DIGEST_EARLIEST_BUILD_TIME).
+# Also the default timezone of a user who never set one (/timezone).
+DIGEST_TIMEZONE = "Europe/Paris"
 
 # Telegram bot (M4)
-DIGEST_SEND_TIME = "08:00"  # HH:MM, local time in DIGEST_TIMEZONE
+DIGEST_SEND_TIME = "08:00"  # HH:MM: a user's default delivery time, in their timezone (/time)
+# Per-user delivery (M6): a job runs every DIGEST_TICK_MINUTES (on the quarter
+# hour) and sends the digest to users whose local time has reached their
+# digest_time and who haven't had today's (their local day). A time between
+# ticks (07:05) is delivered at the next tick (07:15).
+DIGEST_TICK_MINUTES = 15
+# Before this time (HH:MM in DIGEST_TIMEZONE), a scheduled delivery that finds
+# no digest built yet for the server's day sends the previous day's digest
+# instead of building today's. Without it, a user in Tokyo (08:00 JST = 00:00
+# Paris) would trigger the day's build at midnight, and everyone in Europe
+# would get an 8-hour-old digest. Users served before this time (Asia/Pacific
+# mornings, very early risers) get the latest digest built, up to ~a day old.
+DIGEST_EARLIEST_BUILD_TIME = "05:00"
+# A scheduled build that fails (Gemini down) is retried for its recipients at
+# the next ticks; after this many failed ticks (~1 hour) they get a one-line
+# note pointing to /digest <topic> instead (also at the server's day change).
+DIGEST_BUILD_RETRY_TICKS = 4
 RUN_INGEST_ON_START = True  # run the first ingest job shortly after start, not INGEST_EVERY_HOURS later
 INGEST_FIRST_DELAY_SECONDS = 10  # delay before that first run (lets the bot finish starting up)
 TELEGRAM_MAX_MESSAGE_CHARS = 4096  # Telegram's limit per text message (after entity parsing)
@@ -173,6 +192,16 @@ DEFAULT_TOPICS: tuple[str, ...] | None = None
 # The access gate runs on every update; it writes a known user's last_seen_at
 # at most this often (an in-memory timestamp per chat skips the write otherwise).
 USER_SEEN_UPDATE_MINUTES = 10
+# Privacy: chat turns (questions and answers) and the story-message map are
+# deleted after this many days (once a day, from the ingest job). A reply to
+# a story message older than this gets the "not a story" answer.
+CHAT_TURN_RETENTION_DAYS = 30
+# Privacy policy for the server logs (chat ids and which commands or actions
+# were used, never message text), stated by /privacy. Not enforced here: the
+# deployment's log rotation (M7, Docker logging options) must keep to it.
+LOG_RETENTION_DAYS = 14
+# Shown by /timezone as examples (any IANA name is accepted).
+TIMEZONE_EXAMPLES = ("Europe/Paris", "Europe/London", "America/New_York", "Asia/Tokyo")
 
 # clustering evaluation (python -m briefly.eval): LLM-labelled article pairs
 EVAL_DIR = DATA_DIR / "eval"

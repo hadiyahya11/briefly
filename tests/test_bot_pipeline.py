@@ -731,3 +731,236 @@ def test_init_users_commits(db_path, setup_conn):
     pipeline.init_users(db_path, [7], NOW)
 
     assert db.get_user(setup_conn, 7) is not None
+
+
+# --- delivery settings, deliveries, privacy (M6 step 2) ------------------------------
+
+TOKYO = ZoneInfo("Asia/Tokyo")
+
+
+def test_save_digest_time_updates_and_returns_the_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    saved = pipeline.save_digest_time(db_path, 1, "07:30", NOW)
+
+    assert saved.digest_time == "07:30"
+    assert user(db_path, 1).digest_time == "07:30"
+
+
+def test_save_digest_time_creates_a_missing_user(db_path):
+    saved = pipeline.save_digest_time(db_path, 5, "06:15", NOW)
+
+    assert saved.chat_id == 5 and saved.digest_time == "06:15"
+    assert user(db_path, 5).last_seen_at == NOW
+
+
+def test_save_timezone_updates_and_returns_the_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    saved = pipeline.save_timezone(db_path, 1, "Europe/London", NOW, PARIS)
+
+    assert saved.timezone == "Europe/London"
+    assert user(db_path, 1).timezone == "Europe/London"
+
+
+def test_save_timezone_creates_a_missing_user(db_path):
+    saved = pipeline.save_timezone(db_path, 5, "Asia/Tokyo", NOW, PARIS)
+
+    assert saved.chat_id == 5 and saved.timezone == "Asia/Tokyo"
+
+
+def test_save_timezone_moving_east_after_delivery_carries_the_day(db_path):
+    """Delivered on Paris Dec 14; at 20:00 Paris it's Dec 15 in Tokyo: Dec 15 counts as delivered."""
+    evening = NOW.replace(hour=19)  # 20:00 Paris, 04:00 Dec 15 in Tokyo
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.mark_delivered(db_path, [(1, date(2026, 12, 14))])
+
+    saved = pipeline.save_timezone(db_path, 1, "Asia/Tokyo", evening, PARIS)
+
+    assert saved.last_digest_on == date(2026, 12, 15)
+
+
+def test_save_timezone_without_todays_delivery_carries_nothing(db_path):
+    evening = NOW.replace(hour=19)
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.mark_delivered(db_path, [(1, date(2026, 12, 13))])
+
+    assert pipeline.save_timezone(db_path, 1, "Asia/Tokyo", evening, PARIS).last_digest_on == date(2026, 12, 13)
+
+
+def test_save_timezone_from_an_explicit_zone_uses_it_as_the_old_one(db_path):
+    """Tokyo -> Paris at 04:00 JST Dec 15 (20:00 Paris Dec 14): moving west, nothing carried."""
+    evening = NOW.replace(hour=19)
+    pipeline.save_timezone(db_path, 1, "Asia/Tokyo", NOW, PARIS)
+    pipeline.mark_delivered(db_path, [(1, date(2026, 12, 15))])
+
+    saved = pipeline.save_timezone(db_path, 1, "Europe/Paris", evening, PARIS)
+
+    assert saved.last_digest_on == date(2026, 12, 15)  # kept, never moved backwards
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_save_paused(db_path, paused):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.save_paused(db_path, 1, not paused, NOW)
+
+    assert pipeline.save_paused(db_path, 1, paused, NOW).paused is paused
+    assert user(db_path, 1).paused is paused
+
+
+def test_save_paused_creates_a_missing_user(db_path):
+    assert pipeline.save_paused(db_path, 5, True, NOW).paused is True
+
+
+def test_mark_delivered_records_and_commits(db_path, setup_conn):
+    for chat_id in (1, 2):
+        pipeline.touch_user(db_path, chat_id, NOW)
+
+    pipeline.mark_delivered(db_path, [(1, date(2026, 12, 14)), (2, date(2026, 12, 15))])
+
+    assert db.get_user(setup_conn, 1).last_digest_on == date(2026, 12, 14)
+    assert db.get_user(setup_conn, 2).last_digest_on == date(2026, 12, 15)
+
+
+def test_mark_delivered_empty_opens_no_database(tmp_path):
+    missing = tmp_path / "nowhere" / "x.sqlite"
+
+    pipeline.mark_delivered(missing, [])
+
+    assert not missing.exists()
+
+
+def test_forget_user_deletes_the_chats_rows_and_commits(db_path, setup_conn):
+    sent = mapped_story(db_path, setup_conn)  # chat 42, message 77
+    pipeline.touch_user(db_path, 42, NOW)
+    record(db_path, sent.story.id)  # 2 turns, answer messages 1001 and 1002 mapped to the story
+
+    deleted = pipeline.forget_user(db_path, 42)
+
+    assert deleted == db.DeletedData(users=1, story_messages=3, chat_turns=2)
+    assert db.get_user(setup_conn, 42) is None
+    assert setup_conn.execute("SELECT COUNT(*) FROM story_messages WHERE chat_id = 42").fetchone()[0] == 0
+    assert setup_conn.execute("SELECT COUNT(*) FROM chat_turns WHERE chat_id = 42").fetchone()[0] == 0
+
+
+def test_prune_chat_history_uses_the_retention_days(db_path, setup_conn):
+    seed_digest(setup_conn)
+    story_id = db.get_latest_digest(setup_conn, "ai").stories[0].id
+    pipeline.record_story_messages(db_path, [(1, 10, story_id)], NOW - timedelta(days=31))
+    pipeline.record_story_messages(db_path, [(1, 11, story_id)], NOW - timedelta(days=29))
+
+    assert pipeline.prune_chat_history(db_path, NOW, 30) == (0, 1)
+
+    assert pipeline.lookup_story(db_path, 1, 10) is None
+    assert pipeline.lookup_story(db_path, 1, 11) is not None
+
+
+def test_chats_already_sent_finds_chats_with_any_of_the_stories(db_path, setup_conn):
+    seed_digest(setup_conn, stories=((("BBC", True),), (("Verge", True),)))
+    first, second = (s.id for s in db.get_latest_digest(setup_conn, "ai").stories)
+    pipeline.record_story_messages(db_path, [(1, 10, first), (2, 11, second)], NOW)
+    messages = [
+        OutgoingMessage("header"),
+        OutgoingMessage("story 1", story_id=first),
+        OutgoingMessage("story 2", story_id=second),
+    ]
+
+    assert pipeline.chats_already_sent(db_path, messages) == {1, 2}
+
+
+def test_chats_already_sent_header_only_digest_is_never_detected(tmp_path):
+    """No story ids: nothing to look up (and the database isn't even opened)."""
+    missing = tmp_path / "nowhere" / "x.sqlite"
+
+    assert pipeline.chats_already_sent(missing, [OutgoingMessage("header")]) == set()
+    assert not missing.exists()
+
+
+def test_find_digest_for_day_finds_the_digest_of_that_local_day(db_path, setup_conn):
+    digest_id = seed_digest(setup_conn, created_at=NOW - timedelta(days=1))
+
+    found = pipeline.find_digest_for_day(db_path, "ai", date(2026, 12, 13), PARIS)
+
+    assert found is not None and found.id == digest_id
+    assert pipeline.find_digest_for_day(db_path, "ai", date(2026, 12, 14), PARIS) is None
+    assert pipeline.find_digest_for_day(db_path, "science", date(2026, 12, 13), PARIS) is None
+
+
+OLD_USERS = """
+CREATE TABLE users (
+    chat_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, topics TEXT,
+    active INTEGER NOT NULL DEFAULT 1, is_admin INTEGER NOT NULL DEFAULT 0, digest_time TEXT, timezone TEXT
+);
+"""
+
+
+def old_database(tmp_path):
+    path = tmp_path / "old.sqlite"
+    conn = db.connect(path)
+    conn.executescript(OLD_USERS)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_init_database_returns_the_added_columns(tmp_path):
+    path = old_database(tmp_path)
+
+    assert pipeline.init_database(path) == {"users": ["paused", "last_digest_on"]}
+    assert pipeline.init_database(path) == {}
+
+
+def test_init_database_fresh_database_adds_no_columns(tmp_path):
+    assert pipeline.init_database(tmp_path / "fresh.sqlite") == {}
+
+
+def test_init_users_with_tz_marks_chats_that_got_todays_digest(db_path, setup_conn):
+    pipeline.touch_user(db_path, 1, NOW - timedelta(days=3))
+    pipeline.touch_user(db_path, 2, NOW - timedelta(days=3))
+    history_chat(setup_conn, 1, sent_at=NOW)
+
+    pipeline.init_users(db_path, [], NOW, PARIS)
+
+    assert user(db_path, 1).last_digest_on == date(2026, 12, 14)
+    assert user(db_path, 2).last_digest_on is None
+
+
+def test_init_users_without_tz_marks_nobody(db_path, setup_conn):
+    pipeline.touch_user(db_path, 1, NOW - timedelta(days=3))
+    history_chat(setup_conn, 1, sent_at=NOW)
+
+    pipeline.init_users(db_path, [], NOW)
+
+    assert user(db_path, 1).last_digest_on is None
+
+
+def test_init_users_with_tz_marks_backfilled_chats_too(db_path, setup_conn):
+    """First start: chats registered from today's history are marked in the same transaction."""
+    history_chat(setup_conn, 11, sent_at=NOW)
+
+    pipeline.init_users(db_path, [], NOW, PARIS)
+
+    assert user(db_path, 11).last_digest_on == date(2026, 12, 14)
+
+
+def test_touch_user_delivered_on_applies_to_a_new_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW, delivered_on=date(2026, 12, 14))
+
+    assert user(db_path, 1).last_digest_on == date(2026, 12, 14)
+
+
+def test_touch_user_delivered_on_is_ignored_for_an_existing_user(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    pipeline.touch_user(db_path, 1, NOW, delivered_on=date(2026, 12, 14))
+
+    assert user(db_path, 1).last_digest_on is None
+
+
+def test_touch_user_delivered_on_not_written_when_full(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    result = pipeline.touch_user(db_path, 2, NOW, max_users=1, delivered_on=date(2026, 12, 14))
+
+    assert result.status == "full"
+    assert user(db_path, 2) is None

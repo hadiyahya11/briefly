@@ -26,6 +26,7 @@ from typing import Any, Literal
 from qdrant_client import QdrantClient
 
 from briefly import config, db
+from briefly.bot import delivery
 from briefly.bot.format import format_digest_header, format_story
 from briefly.chat import ChatReply, answer_question
 from briefly.digest.digest import build_topic_digest, save_digest
@@ -132,6 +133,12 @@ def find_today_digest(db_path: Path, topic: str, now: datetime, tz: tzinfo) -> d
     """Today's digest of ``topic`` (the local day of ``now`` in ``tz``), or None if not built yet."""
     with open_db(db_path) as conn:
         return db.get_digest_for_day(conn, topic, now.astimezone(tz).date(), tz)
+
+
+def find_digest_for_day(db_path: Path, topic: str, day: date, tz: tzinfo) -> db.StoredDigest | None:
+    """The digest of ``topic`` built on the local ``day`` in ``tz``, or None (the scheduled job's "previous day")."""
+    with open_db(db_path) as conn:
+        return db.get_digest_for_day(conn, topic, day, tz)
 
 
 def build_today_digest(
@@ -298,7 +305,8 @@ class TouchResult:
 
 
 def touch_user(
-    db_path: Path, chat_id: int, now: datetime, *, is_admin: bool = False, max_users: int | None = None
+    db_path: Path, chat_id: int, now: datetime, *, is_admin: bool = False, max_users: int | None = None,
+    delivered_on: date | None = None,
 ) -> TouchResult:
     """Register ``chat_id`` or refresh its ``last_seen_at``, in one short transaction. **Commits.**
 
@@ -306,6 +314,10 @@ def touch_user(
     that many users exist; None = no cap (admins, allowlist mode). An existing
     user always passes, even over the cap (e.g. the cap was lowered), and is
     reactivated (see ``db.upsert_user_seen``).
+
+    ``delivered_on``: stored as a *new* user's ``last_digest_on`` (the gate
+    passes today's date when the default delivery time has already passed,
+    see ``delivery.skip_today_for_new_user``); ignored for existing users.
 
     The count-then-insert isn't atomic against another *process*, but the bot
     is the only writer of ``users`` and its access gate handles one update at
@@ -318,6 +330,8 @@ def touch_user(
                 if users >= max_users:
                     return TouchResult("full", users)
             created = db.upsert_user_seen(conn, chat_id, now, is_admin=is_admin)
+            if created and delivered_on is not None:
+                db.set_last_digest_on(conn, [(chat_id, delivered_on)])
             users = db.count_users(conn)
     return TouchResult("created" if created else "seen", users)
 
@@ -355,8 +369,18 @@ def list_active_users(db_path: Path) -> list[db.User]:
         return db.list_users(conn, active_only=True)
 
 
-def init_users(db_path: Path, admin_ids: Sequence[int], now: datetime) -> dict[int, datetime]:
+def init_users(
+    db_path: Path, admin_ids: Sequence[int], now: datetime, tz: tzinfo | None = None
+) -> dict[int, datetime]:
     """Startup: sync the admins, register the chats of older history, return the active users' last_seen.
+
+    ``tz`` (the server's ``DIGEST_TIMEZONE``): users who already received
+    today's digest but have no delivery recorded are marked delivered
+    (``db.mark_received_today``). That covers the switch from the single
+    08:00 job to per-user times (the old job didn't record deliveries), so
+    nobody gets the digest twice on the day of the deploy. None = skip it:
+    the bot passes ``tz`` only on the start where the migration has just
+    added ``users.last_digest_on`` (a one-time fix, not run on every start).
 
     **Commits.** The returned map seeds the access gate's in-memory cache
     (``BotState.seen``): known, active chats pass without a database write
@@ -375,13 +399,99 @@ def init_users(db_path: Path, admin_ids: Sequence[int], now: datetime) -> dict[i
             first_start = db.count_users(conn) == 0
             db.sync_admins(conn, admin_ids, now)
             backfilled = db.register_known_chats(conn) if first_start else 0
+            received = db.mark_received_today(conn, now.astimezone(tz).date(), tz) if tz is not None else 0
         users = db.list_users(conn)
     if backfilled:
         logger.info("registered %d chats from the message history as users", backfilled)
+    if received:
+        logger.info("%d users already received today's digest: marked delivered", received)
     return {u.chat_id: u.last_seen_at for u in users if u.active}
 
 
-def init_database(db_path: Path) -> None:
-    """Create any missing tables (``story_messages``, ``chat_turns`` on an older database). Safe on every start."""
+def init_database(db_path: Path) -> dict[str, list[str]]:
+    """Create any missing tables and columns; return the columns added per table (``db.init_db``). Safe on every start."""
     with open_db(db_path) as conn:
-        db.init_db(conn)
+        return db.init_db(conn)
+
+
+# --- delivery settings, deliveries, privacy (M6) ----------------------------
+
+
+def _update_or_create(conn, chat_id: int, now: datetime, update: Callable[[], bool]) -> None:
+    """Run ``update``; if the user is missing (deleted meanwhile), create them and run it again. Doesn't commit."""
+    if not update():
+        db.upsert_user_seen(conn, chat_id, now)
+        update()
+
+
+def save_digest_time(db_path: Path, chat_id: int, digest_time: str, now: datetime) -> db.User:
+    """Store the user's delivery time (``"HH:MM"``, already validated); return the updated user. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            _update_or_create(conn, chat_id, now, lambda: db.set_user_digest_time(conn, chat_id, digest_time))
+        return db.get_user(conn, chat_id)
+
+
+def save_timezone(db_path: Path, chat_id: int, tz_name: str, now: datetime, default_tz: tzinfo) -> db.User:
+    """Store the user's timezone (a canonical IANA name); return the updated user. **Commits.**
+
+    If the user got today's digest, the new local day may count as
+    delivered too (``delivery.carried_over_day``), so a move east doesn't
+    resend the same digest.
+    """
+    with open_db(db_path) as conn:
+        with conn:
+            user = db.get_user(conn, chat_id)
+            if user is None:  # deleted meanwhile (normally the gate just registered them)
+                db.upsert_user_seen(conn, chat_id, now)
+                user = db.get_user(conn, chat_id)
+            old_tz = delivery.user_zone(user, default_tz)
+            db.set_user_timezone(conn, chat_id, tz_name)
+            user = db.get_user(conn, chat_id)
+            carried = delivery.carried_over_day(user, now, old_tz, delivery.user_zone(user, default_tz))
+            if carried is not None:
+                db.set_last_digest_on(conn, [(chat_id, carried)])
+        return db.get_user(conn, chat_id)
+
+
+def save_paused(db_path: Path, chat_id: int, paused: bool, now: datetime) -> db.User:
+    """Pause or resume the user's daily digest; return the updated user. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            _update_or_create(conn, chat_id, now, lambda: db.set_user_paused(conn, chat_id, paused))
+        return db.get_user(conn, chat_id)
+
+
+def chats_already_sent(db_path: Path, messages: Sequence[OutgoingMessage]) -> set[int]:
+    """The chats that already have one of these messages' stories (see ``db.chats_with_stories``).
+
+    A digest with no stories (only a header) can't be detected: it's sent again, which is harmless.
+    """
+    story_ids = [m.story_id for m in messages if m.story_id is not None]
+    if not story_ids:
+        return set()
+    with open_db(db_path) as conn:
+        return db.chats_with_stories(conn, story_ids)
+
+
+def mark_delivered(db_path: Path, deliveries: Sequence[tuple[int, date]]) -> None:
+    """Record ``(chat_id, local_day)`` scheduled deliveries in one transaction. **Commits.**"""
+    if not deliveries:
+        return
+    with open_db(db_path) as conn:
+        with conn:
+            db.set_last_digest_on(conn, deliveries)
+
+
+def forget_user(db_path: Path, chat_id: int) -> db.DeletedData:
+    """Delete everything stored about ``chat_id`` (user row, story messages, chat turns) at once. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            return db.delete_user_data(conn, chat_id)
+
+
+def prune_chat_history(db_path: Path, now: datetime, days: int) -> tuple[int, int]:
+    """Delete chat turns and story messages older than ``days``; return ``(turns, story_messages)``. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            return db.prune_chat_history(conn, now - timedelta(days=days))

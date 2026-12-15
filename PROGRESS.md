@@ -152,6 +152,7 @@ Target: demo-ready around 2026-12-15.
 **Goal (user, 2026-12-15):** a public link recruiters can try, built like a product.
 - **M6, multi-user product:** open access with caps and a max number of users; a `users` table; onboarding; an inline-keyboard topic picker from a catalog; per-user delivery time; per-user/global caps (free tier); /pause /forget /privacy; admin /stats; 2–3 new topics.
 - **M7, deploy and showcase:** Docker, VPS, README with a "Try it" link and GIF, monitoring, pruning, final mock interview.
+  - Deploy checklist: Docker logging must rotate and delete the bot's logs after `LOG_RETENTION_DAYS` (14 days), as `/privacy` promises (e.g. the `local` or `json-file` driver with `max-size`/`max-file` sized for that, or the host's journald retention).
 
 Each starts only on the user's go. Plan: ~/.claude/plans/compressed-jumping-whale-of-e67be6a9-9243-4b90-8aba-25e6f4a5cb4a.md
 

@@ -1374,3 +1374,395 @@ def test_register_known_chats_leaves_existing_users_untouched(conn):
 
 def test_register_known_chats_empty_history(conn):
     assert db.register_known_chats(conn) == 0
+
+
+# --- M6 step 2: migrations, delivery settings, privacy ------------------------------------
+
+OLD_USERS_SCHEMA = """
+CREATE TABLE users (
+    chat_id       INTEGER PRIMARY KEY,
+    created_at    TEXT    NOT NULL,
+    last_seen_at  TEXT    NOT NULL,
+    topics        TEXT,
+    active        INTEGER NOT NULL DEFAULT 1,
+    is_admin      INTEGER NOT NULL DEFAULT 0,
+    digest_time   TEXT,
+    timezone      TEXT
+);
+"""
+
+
+def columns(conn, table="users"):
+    return [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+
+
+@pytest.fixture
+def old_conn(tmp_path):
+    """A database whose users table predates ``paused`` / ``last_digest_on``, with one user in it."""
+    connection = db.connect(tmp_path / "old.sqlite")
+    connection.executescript(OLD_USERS_SCHEMA)
+    connection.execute(
+        "INSERT INTO users (chat_id, created_at, last_seen_at, topics) VALUES (1, ?, ?, '[\"ai\"]')",
+        (db.to_utc_iso(T0), db.to_utc_iso(T0)),
+    )
+    connection.commit()
+    yield connection
+    connection.close()
+
+
+def test_migrations_list_the_new_users_columns():
+    assert set(db.MIGRATIONS["users"]) == {"paused", "last_digest_on"}
+
+
+def test_init_db_migrates_an_old_users_table_and_returns_the_added_columns(old_conn):
+    added = db.init_db(old_conn)
+
+    assert added == {"users": ["paused", "last_digest_on"]}
+    assert {"paused", "last_digest_on"} <= set(columns(old_conn))
+
+
+def test_init_db_migration_keeps_existing_rows_with_defaults(old_conn):
+    db.init_db(old_conn)
+
+    user = db.get_user(old_conn, 1)
+    assert user.topics == ("ai",)
+    assert (user.paused, user.last_digest_on) == (False, None)
+
+
+def test_init_db_migration_is_idempotent(old_conn):
+    db.init_db(old_conn)
+
+    assert db.init_db(old_conn) == {}
+    assert columns(old_conn).count("paused") == 1
+
+
+def test_init_db_on_a_fresh_database_adds_nothing(tmp_path):
+    connection = db.connect(tmp_path / "fresh.sqlite")
+    try:
+        assert db.init_db(connection) == {}
+        assert {"paused", "last_digest_on"} <= set(columns(connection))
+    finally:
+        connection.close()
+
+
+def test_add_missing_columns_adds_only_missing_ones_and_commits(old_conn, tmp_path):
+    added = db.add_missing_columns(old_conn, "users", {"timezone": "TEXT", "extra": "INTEGER NOT NULL DEFAULT 3"})
+
+    assert added == ["extra"]
+    other = db.connect(tmp_path / "old.sqlite")  # a second connection sees the change: committed
+    try:
+        assert other.execute("SELECT extra FROM users WHERE chat_id = 1").fetchone()["extra"] == 3
+    finally:
+        other.close()
+
+
+def test_add_missing_columns_second_run_adds_nothing(old_conn):
+    db.add_missing_columns(old_conn, "users", {"extra": "TEXT"})
+
+    assert db.add_missing_columns(old_conn, "users", {"extra": "TEXT"}) == []
+
+
+def test_get_user_unreadable_last_digest_on_means_never(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    conn.execute("UPDATE users SET last_digest_on = 'yesterday' WHERE chat_id = 1")
+
+    assert db.get_user(conn, 1).last_digest_on is None
+
+
+# setters
+
+
+def test_set_user_digest_time_round_trip_and_reset(conn):
+    db.upsert_user_seen(conn, 1, T0)
+
+    assert db.set_user_digest_time(conn, 1, "07:30") is True
+    assert db.get_user(conn, 1).digest_time == "07:30"
+    db.set_user_digest_time(conn, 1, None)
+    assert db.get_user(conn, 1).digest_time is None
+
+
+def test_set_user_timezone_round_trip(conn):
+    db.upsert_user_seen(conn, 1, T0)
+
+    assert db.set_user_timezone(conn, 1, "Asia/Tokyo") is True
+    assert db.get_user(conn, 1).timezone == "Asia/Tokyo"
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_set_user_paused_round_trip(conn, paused):
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_user_paused(conn, 1, not paused)
+
+    assert db.set_user_paused(conn, 1, paused) is True
+    assert db.get_user(conn, 1).paused is paused
+
+
+@pytest.mark.parametrize(
+    "setter, value",
+    [(db.set_user_digest_time, "07:30"), (db.set_user_timezone, "Asia/Tokyo"), (db.set_user_paused, True)],
+)
+def test_setters_return_false_for_an_unknown_user(conn, setter, value):
+    assert setter(conn, 999, value) is False
+    assert db.count_users(conn) == 0
+
+
+def test_setters_only_touch_their_user(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.upsert_user_seen(conn, 2, T0)
+
+    db.set_user_paused(conn, 1, True)
+    db.set_user_digest_time(conn, 1, "07:30")
+
+    other = db.get_user(conn, 2)
+    assert (other.paused, other.digest_time) == (False, None)
+
+
+def test_set_last_digest_on_records_several_users(conn):
+    for chat_id in (1, 2):
+        db.upsert_user_seen(conn, chat_id, T0)
+
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 15)), (2, date(2026, 12, 14))])
+
+    assert db.get_user(conn, 1).last_digest_on == date(2026, 12, 15)
+    assert db.get_user(conn, 2).last_digest_on == date(2026, 12, 14)
+
+
+def test_set_last_digest_on_never_moves_backwards(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 16))])
+
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 15))])
+
+    assert db.get_user(conn, 1).last_digest_on == date(2026, 12, 16)
+
+
+def test_set_last_digest_on_moves_forwards(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 15))])
+
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 16))])
+
+    assert db.get_user(conn, 1).last_digest_on == date(2026, 12, 16)
+
+
+def test_set_last_digest_on_unknown_user_creates_nothing(conn):
+    db.set_last_digest_on(conn, [(999, date(2026, 12, 15))])
+
+    assert db.count_users(conn) == 0
+
+
+def test_set_last_digest_on_compares_across_month_and_year_boundaries(conn):
+    """ISO strings sort as dates: 2027-01-01 beats 2026-12-31 (and 2026-10-01 beats 2026-09-30)."""
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_last_digest_on(conn, [(1, date(2027, 1, 1))])
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 31))])
+
+    assert db.get_user(conn, 1).last_digest_on == date(2027, 1, 1)
+
+
+# mark_received_today
+
+DAY = date(2026, 12, 15)
+MORNING = datetime(2026, 12, 15, 7, 0, tzinfo=UTC)  # 08:00 in Paris
+
+
+def digest_story(conn, created_at=MORNING, topic="ai"):
+    digest_id = new_digest(conn, topic=topic, created_at=created_at)
+    return new_story(conn, digest_id)
+
+
+def show(conn, chat_id, story_id, sent_at=MORNING, message_id=None):
+    message_id = message_id if message_id is not None else 1000 + chat_id
+    db.save_story_message(conn, chat_id=chat_id, message_id=message_id, story_id=story_id, sent_at=sent_at)
+
+
+def test_mark_received_today_marks_users_who_got_todays_digest(conn):
+    story = digest_story(conn)
+    for chat_id in (1, 2):
+        db.upsert_user_seen(conn, chat_id, T0)
+    show(conn, 1, story)
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 1
+
+    assert db.get_user(conn, 1).last_digest_on == DAY
+    assert db.get_user(conn, 2).last_digest_on is None
+
+
+def test_mark_received_today_skips_users_with_their_own_timezone(conn):
+    story = digest_story(conn)
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_user_timezone(conn, 1, "Asia/Tokyo")
+    show(conn, 1, story)
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 0
+    assert db.get_user(conn, 1).last_digest_on is None
+
+
+def test_mark_received_today_leaves_a_recorded_delivery_alone(conn):
+    story = digest_story(conn)
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_last_digest_on(conn, [(1, date(2026, 12, 20))])
+    show(conn, 1, story)
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 0
+    assert db.get_user(conn, 1).last_digest_on == date(2026, 12, 20)
+
+
+def test_mark_received_today_ignores_a_message_sent_yesterday(conn):
+    story = digest_story(conn, created_at=MORNING - timedelta(days=1))
+    db.upsert_user_seen(conn, 1, T0)
+    show(conn, 1, story, sent_at=MORNING - timedelta(days=1))
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 0
+
+
+def test_mark_received_today_ignores_an_answer_today_about_yesterdays_story(conn):
+    """A chat answer recorded today maps to an old digest's story: that's not today's digest."""
+    story = digest_story(conn, created_at=MORNING - timedelta(days=1))
+    db.upsert_user_seen(conn, 1, T0)
+    show(conn, 1, story, sent_at=MORNING)
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 0
+
+
+def test_mark_received_today_uses_the_local_day_bounds(conn):
+    """23:30 UTC on Dec 14 is 00:30 on Dec 15 in Paris: it counts for Dec 15."""
+    late = datetime(2026, 12, 14, 23, 30, tzinfo=UTC)
+    story = digest_story(conn, created_at=late)
+    db.upsert_user_seen(conn, 1, T0)
+    show(conn, 1, story, sent_at=late)
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 1
+
+
+def test_mark_received_today_counts_a_user_once(conn):
+    story = digest_story(conn)
+    db.upsert_user_seen(conn, 1, T0)
+    show(conn, 1, story, message_id=1)
+    show(conn, 1, story, message_id=2)
+
+    assert db.mark_received_today(conn, DAY, PARIS) == 1
+
+
+# chats_with_stories
+
+
+def test_chats_with_stories_empty_ids_is_an_empty_set(conn):
+    assert db.chats_with_stories(conn, []) == set()
+
+
+def test_chats_with_stories_several_ids_distinct_chats(conn):
+    a, b, c = digest_story(conn), digest_story(conn), digest_story(conn)
+    show(conn, 1, a, message_id=1)
+    show(conn, 1, b, message_id=2)  # chat 1 twice: once in the result
+    show(conn, 2, b, message_id=3)
+    show(conn, 3, c, message_id=4)  # another story: not asked
+
+    assert db.chats_with_stories(conn, [a, b]) == {1, 2}
+
+
+def test_chats_with_stories_accepts_a_generator_with_duplicates(conn):
+    a = digest_story(conn)
+    show(conn, 1, a)
+
+    assert db.chats_with_stories(conn, (x for x in [a, a])) == {1}
+
+
+def test_chats_with_stories_unknown_ids(conn):
+    assert db.chats_with_stories(conn, [12345]) == set()
+
+
+# delete_user_data
+
+
+def populate_chat(conn, chat_id, story_id):
+    db.upsert_user_seen(conn, chat_id, T0)
+    show(conn, chat_id, story_id, message_id=1)
+    show(conn, chat_id, story_id, message_id=2)
+    turn(conn, story_id, chat_id=chat_id)
+    turn(conn, story_id, role="assistant", chat_id=chat_id)
+    turn(conn, story_id, chat_id=chat_id)
+
+
+def test_delete_user_data_removes_every_row_of_the_chat(conn):
+    story = digest_story(conn)
+    populate_chat(conn, 1, story)
+
+    deleted = db.delete_user_data(conn, 1)
+
+    assert deleted == db.DeletedData(users=1, story_messages=2, chat_turns=3)
+    assert db.get_user(conn, 1) is None
+    assert conn.execute("SELECT COUNT(*) FROM story_messages WHERE chat_id = 1").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM chat_turns WHERE chat_id = 1").fetchone()[0] == 0
+
+
+def test_delete_user_data_leaves_other_chats_and_digests_alone(conn):
+    story = digest_story(conn)
+    populate_chat(conn, 1, story)
+    populate_chat(conn, 2, story)
+
+    db.delete_user_data(conn, 1)
+
+    assert db.get_user(conn, 2) is not None
+    assert conn.execute("SELECT COUNT(*) FROM story_messages WHERE chat_id = 2").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM chat_turns WHERE chat_id = 2").fetchone()[0] == 3
+    assert conn.execute("SELECT COUNT(*) FROM digest_stories").fetchone()[0] == 1
+
+
+def test_delete_user_data_unknown_chat_deletes_nothing(conn):
+    assert db.delete_user_data(conn, 999) == db.DeletedData(0, 0, 0)
+
+
+def test_delete_user_data_with_history_but_no_user_row(conn):
+    story = digest_story(conn)
+    show(conn, 5, story)
+
+    assert db.delete_user_data(conn, 5) == db.DeletedData(users=0, story_messages=1, chat_turns=0)
+
+
+# prune_chat_history
+
+CUTOFF = datetime(2026, 11, 15, 8, 0, tzinfo=UTC)
+
+
+def test_prune_chat_history_deletes_rows_older_than_the_cutoff(conn):
+    story = digest_story(conn)
+    show(conn, 1, story, sent_at=CUTOFF - timedelta(seconds=1), message_id=1)
+    show(conn, 1, story, sent_at=CUTOFF, message_id=2)  # exactly at the cutoff: kept
+    show(conn, 1, story, sent_at=CUTOFF + timedelta(days=1), message_id=3)
+    turn(conn, story, created_at=CUTOFF - timedelta(days=3))
+    turn(conn, story, created_at=CUTOFF)
+
+    assert db.prune_chat_history(conn, CUTOFF) == (1, 1)
+
+    remaining = [r["message_id"] for r in conn.execute("SELECT message_id FROM story_messages ORDER BY message_id")]
+    assert remaining == [2, 3]
+    assert conn.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 1
+
+
+def test_prune_chat_history_compares_in_utc(conn):
+    """A cutoff given in Paris time means the same instant: 09:00 Paris = 08:00 UTC."""
+    story = digest_story(conn)
+    show(conn, 1, story, sent_at=CUTOFF - timedelta(minutes=30))
+
+    assert db.prune_chat_history(conn, CUTOFF.astimezone(PARIS)) == (0, 1)
+
+
+def test_prune_chat_history_leaves_users_and_digests(conn):
+    story = digest_story(conn)
+    db.upsert_user_seen(conn, 1, CUTOFF - timedelta(days=90))
+    show(conn, 1, story, sent_at=CUTOFF - timedelta(days=60))
+
+    db.prune_chat_history(conn, CUTOFF)
+
+    assert db.get_user(conn, 1) is not None
+    assert conn.execute("SELECT COUNT(*) FROM digest_stories").fetchone()[0] == 1
+
+
+def test_prune_chat_history_pruned_message_is_no_longer_a_story(conn):
+    story = digest_story(conn)
+    show(conn, 1, story, sent_at=CUTOFF - timedelta(days=1), message_id=7)
+
+    db.prune_chat_history(conn, CUTOFF)
+
+    assert db.get_story_for_message(conn, 1, 7) is None

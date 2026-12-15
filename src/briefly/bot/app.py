@@ -5,8 +5,10 @@ for updates (no public URL needed) and its ``JobQueue`` runs
 
 * ``ingest_job`` every ``INGEST_EVERY_HOURS`` (first run shortly after start
   if ``RUN_INGEST_ON_START``): fetch feeds, then embed new articles;
-* ``digest_job`` every day at ``DIGEST_SEND_TIME`` in ``DIGEST_TIMEZONE``:
-  today's digest of each topic, built once and sent to every user who chose it.
+* ``digest_job`` every ``DIGEST_TICK_MINUTES`` (on the quarter hour): the
+  daily digest for every user whose own delivery time has come (``/time``,
+  ``/timezone``; see ``delivery.py``) and who hasn't had today's; each topic's
+  digest is built once per server day and shared by all its recipients.
 
 Users and access (M6)
 ---------------------
@@ -18,7 +20,8 @@ mode; admins (``ADMIN_CHAT_IDS``) always pass. Groups are ignored. ``/start``
 greets the user and shows the topic picker (inline buttons, ``t:<key>``
 callbacks, each toggle saved at once); ``/topics`` reopens it. A user who
 blocks the bot is marked inactive on the next ``Forbidden`` and reactivated
-by their next message.
+by their next message. ``/pause`` / ``/resume`` stop and restart the daily
+digest, ``/forget`` deletes the chat's data, ``/privacy`` says what's kept.
 
 A digest is sent as a header message and then **one message per story**,
 and each story message id is saved in ``story_messages``, so a reply to a
@@ -80,9 +83,9 @@ import asyncio
 import html
 import logging
 import threading
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -109,7 +112,7 @@ from telegram.ext import (
 )
 
 from briefly import config, db
-from briefly.bot import pipeline
+from briefly.bot import delivery, pipeline
 from briefly.bot.format import format_chat_answer, split_message
 from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
 from briefly.index.store import ensure_collection, get_client
@@ -148,6 +151,30 @@ KEEP_ONE_TOPIC = "Keep at least one topic."
 
 
 @dataclass
+class PendingTopic:
+    """Chats that are owed a topic whose scheduled build failed, with each chat's own count of failed tries.
+
+    Mutable on purpose (it's tick state, not a record): each failing tick
+    adds its recipients and bumps every owed chat's count. Counts are per
+    chat, so a user who becomes due while the topic is already failing
+    gets their own ``DIGEST_BUILD_RETRY_TICKS`` tries instead of inheriting
+    the earlier users' count. ``failures`` counts the topic's failed ticks
+    (logs); a chat with no entry in ``tries`` counts as ``failures``.
+    """
+
+    chats: set[int] = field(default_factory=set)
+    failures: int = 0
+    tries: dict[int, int] = field(default_factory=dict)
+
+    def tries_of(self, chat_id: int) -> int:
+        return self.tries.get(chat_id, self.failures)
+
+    def discard(self, chat_id: int) -> None:
+        self.chats.discard(chat_id)
+        self.tries.pop(chat_id, None)
+
+
+@dataclass
 class BotState:
     """Everything the handlers and jobs share, stored in ``application.bot_data[STATE_KEY]``.
 
@@ -183,6 +210,17 @@ class BotState:
     qdrant_lock: threading.Lock = field(default_factory=threading.Lock)
     ingest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     digest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one digest tick at a time
+    # chats whose digest messages are going out right now (tick or /digest):
+    # /forget waits, and a second send to the same chat is skipped
+    sending: set[int] = field(default_factory=set)
+    # (server day, topic key) -> scheduled recipients whose topic failed to
+    # build; retried by the next ticks (in memory: a restart forgets them)
+    pending: dict[tuple[date, str], "PendingTopic"] = field(default_factory=dict)
+    # chats that /forget'ed since they last registered: a tick already under
+    # way skips them (its recipient list was read before the delete)
+    forgotten: set[int] = field(default_factory=set)
+    pruned_on: date | None = None  # server day of the last chat-history prune (once a day)
     qdrant_client: QdrantClient | None = None  # the real client, closed on shutdown
     qdrant: LockedQdrant | None = None  # what the pipeline uses
     llm: LLMClient | None = None  # digests: patient (retries, long budget)
@@ -231,9 +269,18 @@ def _utc_now() -> datetime:
 
 
 def parse_send_time(value: str, tz: ZoneInfo) -> time:
-    """``"08:00"`` -> an aware ``time`` in ``tz`` (PTB's ``run_daily`` uses its tzinfo)."""
+    """``"08:00"`` -> an aware ``time`` in ``tz``."""
     hours, minutes = (int(part) for part in value.split(":"))
     return time(hours, minutes, tzinfo=tz)
+
+
+def _default_send_time() -> time:
+    """``DIGEST_SEND_TIME`` as a naive ``time`` (read at call time, so tests can patch the config)."""
+    return parse_send_time(config.DIGEST_SEND_TIME, ZoneInfo("UTC")).replace(tzinfo=None)
+
+
+def _earliest_build_time() -> time:
+    return parse_send_time(config.DIGEST_EARLIEST_BUILD_TIME, ZoneInfo("UTC")).replace(tzinfo=None)
 
 
 # --- sending ---------------------------------------------------------------
@@ -331,9 +378,14 @@ async def deliver_topic(
 
 
 async def topic_messages(
-    bot, state: BotState, topic: Topic, *, notify_chat: int | None = None
+    bot, state: BotState, topic: Topic, *, notify_chat: int | None = None, scheduled: bool = False
 ) -> list[OutgoingMessage] | None:
     """Today's messages for ``topic`` (header + stories), building the digest first if needed; None on failure.
+
+    ``scheduled`` (the tick job): before ``DIGEST_EARLIEST_BUILD_TIME`` (server
+    time), if today's digest isn't built yet, the previous server day's
+    digest is sent instead of building one in the middle of the night (see
+    ``config.DIGEST_EARLIEST_BUILD_TIME``); built as usual if there's none.
 
     Runs under ``state.digest_lock``: one build at a time, and a second
     caller for the same topic finds the digest the first one just saved
@@ -348,6 +400,15 @@ async def topic_messages(
         day = now.astimezone(state.tz).date()
         try:
             digest = await asyncio.to_thread(pipeline.find_today_digest, state.db_path, topic.key, now, state.tz)
+            if digest is None and scheduled and now.astimezone(state.tz).time() < _earliest_build_time():
+                yesterday = day - timedelta(days=1)
+                digest = await asyncio.to_thread(
+                    pipeline.find_digest_for_day, state.db_path, topic.key, yesterday, state.tz
+                )
+                if digest is not None:
+                    day = yesterday
+                    logger.info("%s: before %s, sending the previous day's digest %s",
+                                topic.key, config.DIGEST_EARLIEST_BUILD_TIME, digest.id)
             if digest is None:
                 note = None
                 if notify_chat is not None:
@@ -371,10 +432,31 @@ async def topic_messages(
 
 
 async def send_topic(
-    bot, state: BotState, topic: Topic, messages: Sequence[OutgoingMessage], chat_ids: Sequence[int]
-) -> None:
-    """Send a topic's messages to each chat in turn (no lock held); one chat failing never stops the others."""
+    bot, state: BotState, topic: Topic, messages: Sequence[OutgoingMessage], chat_ids: Sequence[int],
+    *, on_delivered: Callable[[int], Awaitable[None]] | None = None,
+) -> list[int]:
+    """Send a topic's messages to each chat in turn (no lock held); return the chats that got all of them.
+
+    One chat failing never stops the others. ``on_delivered(chat_id)`` is
+    awaited right after each chat's send succeeds (the tick records the
+    delivery there, so a restart mid-send doesn't resend to the chats
+    already served); it must not raise.
+
+    A chat is in ``state.sending`` while its messages go out: ``/forget``
+    waits for it, and a chat that another send is already serving (a tick
+    and a ``/digest`` at once) is skipped here rather than sent the digest twice.
+    A chat in ``state.forgotten`` (it deleted its data after the caller read
+    the recipients) is skipped too.
+    """
+    delivered: list[int] = []
     for chat_id in chat_ids:
+        if chat_id in state.sending:
+            logger.info("%s: chat %s is already being sent a digest, skipped", topic.key, chat_id)
+            continue
+        if chat_id in state.forgotten:
+            logger.info("%s: chat %s deleted its data, skipped", topic.key, chat_id)
+            continue
+        state.sending.add(chat_id)
         try:
             count = await send_digest_messages(bot, state, chat_id, messages)
         except Forbidden:
@@ -387,7 +469,13 @@ async def send_topic(
             # must not stop the other chats and topics
             logger.exception("%s: sending the digest to chat %s failed", topic.key, chat_id)
             continue
+        finally:
+            state.sending.discard(chat_id)
         logger.info("%s: sent %d messages to chat %s", topic.key, count, chat_id)
+        delivered.append(chat_id)
+        if on_delivered is not None:
+            await on_delivered(chat_id)
+    return delivered
 
 
 async def mark_unreachable(state: BotState, chat_id: int, topic_key: str) -> None:
@@ -479,6 +567,7 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         raise ApplicationHandlerStop
     if chat is not None and chat.type != ChatType.PRIVATE:
         logger.debug("update from %s chat %s: ignored", chat.type, chat_id)
+        await _answer_silently(update)  # a button tap in a group: stop the spinner, register nothing
         raise ApplicationHandlerStop
     if not state.may_use(chat_id):
         await _refuse_unlisted(update, context, chat_id)
@@ -493,11 +582,13 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not trusted and chat_id in state.turned_away:
         # already refused while full: no DB work per message from it (until a
         # restart clears the set, it can't register even if a slot frees up)
+        await _answer_silently(update)
         raise ApplicationHandlerStop
     try:
         result = await asyncio.to_thread(
             pipeline.touch_user, state.db_path, chat_id, now,
             is_admin=is_admin, max_users=None if trusted else state.max_users,
+            delivered_on=delivery.skip_today_for_new_user(now, _default_send_time(), state.tz),
         )
     except Exception:
         logger.exception("chat %s: could not record the user", chat_id)
@@ -508,14 +599,28 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _refuse_full(update, state, chat_id, result.users)
         raise ApplicationHandlerStop
     if result.status == "created":
+        state.forgotten.discard(chat_id)  # a user who /forget'ed and came back
         logger.info("new user registered (chat %s, %d/%d)", chat_id, result.users, state.max_users)
     state.seen[chat_id] = now
     state.turned_away.discard(chat_id)
 
 
+async def _answer_silently(update: Update) -> None:
+    """If ``update`` is a button tap, answer it with no text, so the client's button stops spinning.
+
+    For taps the bot refuses (groups, chats not allowed, chats turned away):
+    without an answer Telegram shows a spinner on the button for a while.
+    """
+    if update.callback_query is not None:
+        await _answer(update.callback_query)
+
+
 async def _refuse_unlisted(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
-    """Allowlist mode, chat not allowed: its chat id on ``/start``, silence otherwise."""
+    """Allowlist mode, chat not allowed: its chat id on ``/start``, a silent answer to a tap, silence otherwise."""
     logger.info("update from chat %s, not in ALLOWED_CHAT_IDS: ignored", chat_id)
+    if update.callback_query is not None:
+        await _answer_silently(update)
+        return
     message = update.effective_message
     if message is not None and addressed_command(message.text, _bot_username(context)) == "start":
         try:
@@ -528,6 +633,7 @@ async def _refuse_full(update: Update, state: BotState, chat_id: int, users: int
     """Open mode at ``max_users``: tell a new chat once (per process), then ignore it silently."""
     logger.info("chat %s refused: the bot is full (%d/%d users)", chat_id, users, state.max_users)
     if chat_id in state.turned_away:
+        await _answer_silently(update)
         return
     state.turned_away.add(chat_id)
     message = update.effective_message
@@ -553,10 +659,15 @@ def help_text(state: BotState) -> str:
         "/digest: today's digest for your topics\n"
         f"/digest &lt;topic&gt;: one topic ({html.escape(keys)})\n"
         "/topics: choose your topics\n"
+        "/time: when your daily digest arrives (e.g. /time 07:30)\n"
+        "/timezone: your timezone (e.g. /timezone Europe/London)\n"
+        "/pause, /resume: stop or restart the daily digest\n"
         "/sources: the feeds of each topic\n"
+        "/privacy: what I store and who sees it\n"
+        "/forget: delete all your data\n"
         "/help: this message\n\n"
-        f"The digest arrives every day at {config.DIGEST_SEND_TIME} ({html.escape(config.DIGEST_TIMEZONE)}). "
-        "Reply to a story message to ask about that story."
+        f"By default the digest arrives every day at {config.DIGEST_SEND_TIME} "
+        f"({html.escape(config.DIGEST_TIMEZONE)}). Reply to a story message to ask about that story."
     )
 
 
@@ -569,7 +680,8 @@ def welcome_text() -> str:
         "Reply to any story to ask about it: answers cite their sources and can search the web "
         "when the articles aren't enough.\n\n"
         f"The digest arrives every day at {config.DIGEST_SEND_TIME} "
-        f"({html.escape(config.DIGEST_TIMEZONE)}). /help lists the commands."
+        f"({html.escape(config.DIGEST_TIMEZONE)}): change it with /time and /timezone. "
+        "/help lists the commands."
     )
 
 
@@ -743,10 +855,292 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
         topics = state.user_topics(user)
 
+    if chat_id in state.sending:  # the daily tick is sending this chat its digest right now
+        await update.effective_message.reply_text("Your daily digest is being sent right now.")
+        return
     if state.digest_lock.locked():  # held only while a digest is being found or built
         await update.effective_message.reply_text("A digest is being built right now; yours follows when it's ready.")
+    received = 0
     for topic in topics:
-        await deliver_topic(context.bot, state, topic, [chat_id], notify_chat=chat_id)
+        messages = await topic_messages(context.bot, state, topic, notify_chat=chat_id)
+        if messages is not None:
+            received += chat_id in await send_topic(context.bot, state, topic, messages, [chat_id])
+    # only a complete /digest replaces today's scheduled one: a topic that
+    # failed to build (or to send) leaves the day due, so the tick retries it
+    # (topics already received are skipped there: chats_already_sent)
+    if received == len(topics) and not context.args:
+        await record_manual_digest(state, chat_id)
+
+
+async def record_manual_digest(state: BotState, chat_id: int) -> None:
+    """After a complete ``/digest`` (every one of the user's topics arrived), count today as delivered.
+
+    A failure is only logged.
+
+    Someone who asks at 07:00 shouldn't get the same digest again from the
+    08:00 tick. ``/digest <topic>`` doesn't count: the other topics are still due.
+    """
+    try:
+        user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+        if user is not None:
+            day = delivery.local_today(user, state.clock(), state.tz)
+            await asyncio.to_thread(pipeline.mark_delivered, state.db_path, [(chat_id, day)])
+    except Exception:
+        logger.exception("chat %s: could not record the /digest delivery", chat_id)
+
+
+# --- delivery settings, pause, privacy (M6) ---------------------------------
+
+
+def _status(state: BotState, user: db.User) -> str:
+    return delivery.delivery_status(
+        user, state.clock(), default_time=_default_send_time(), default_tz=state.tz,
+        tick_minutes=config.DIGEST_TICK_MINUTES,
+    )
+
+
+def _user_time_and_zone(state: BotState, user: db.User) -> tuple[str, str]:
+    """The user's effective delivery time and timezone name, for messages."""
+    at = delivery.format_hhmm(delivery.user_send_time(user, _default_send_time()))
+    zone = delivery.user_zone(user, state.tz)
+    return at, getattr(zone, "key", None) or str(zone)
+
+
+async def _current_user(state: BotState, chat_id: int) -> db.User:
+    """The chat's user row; the gate registered it, but a ``/forget`` in between may have removed it."""
+    user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+    if user is None:
+        now = state.clock()
+        await asyncio.to_thread(
+            pipeline.touch_user, state.db_path, chat_id, now,
+            delivered_on=delivery.skip_today_for_new_user(now, _default_send_time(), state.tz),
+        )
+        user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+    return user
+
+
+async def time_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/time: show the delivery time; /time HH:MM: set it (00:00-23:59, in the user's timezone)."""
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    message = update.effective_message
+    if not context.args:
+        user = await _current_user(state, chat_id)
+        at, zone = _user_time_and_zone(state, user)
+        await message.reply_text(
+            f"Your daily digest arrives at {at} ({zone}): {_status(state, user)}.\n\n"
+            "Change it with /time HH:MM, e.g. /time 07:30 (24-hour clock). Digests go out every "
+            f"{config.DIGEST_TICK_MINUTES} minutes, so other times are rounded up (07:05 means 07:15). "
+            "/timezone sets your timezone."
+        )
+        return
+    # exactly one HH:MM (24-hour): "/time 7:30 pm" must not quietly mean 07:30
+    value = delivery.parse_hhmm(context.args[0]) if len(context.args) == 1 else None
+    if value is None:
+        await message.reply_text("Please give a time between 00:00 and 23:59, e.g. /time 07:30.")
+        return
+    text = delivery.format_hhmm(value)
+    user = await asyncio.to_thread(pipeline.save_digest_time, state.db_path, chat_id, text, state.clock())
+    _, zone = _user_time_and_zone(state, user)
+    logger.info("chat %s: delivery time set", chat_id)
+    reply = f"Done: your daily digest now arrives at {text} ({zone}): {_status(state, user)}."
+    served = delivery.effective_time(value)
+    if served != value:
+        reply += (
+            f"\n\nDigests go out every {config.DIGEST_TICK_MINUTES} minutes, "
+            f"so {text} means {delivery.format_hhmm(served)}."
+        )
+    if user.paused:
+        reply += "\n\nYour digest is paused: send /resume to get it again."
+    await message.reply_text(reply)
+
+
+async def timezone_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/timezone: show the timezone and examples; /timezone <IANA name>: set it (validated, any case)."""
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    message = update.effective_message
+    examples = ", ".join(config.TIMEZONE_EXAMPLES)
+    if not context.args:
+        user = await _current_user(state, chat_id)
+        at, zone = _user_time_and_zone(state, user)
+        await message.reply_text(
+            f"Your timezone is {zone}: the digest arrives at {at} local time.\n\n"
+            f"Change it with /timezone <name>, e.g. /timezone Europe/London, or tap one below. "
+            f"Examples: {examples}.",
+            reply_markup=timezone_keyboard(),
+        )
+        return
+    name = delivery.resolve_timezone(context.args[0])
+    if name is None:
+        await message.reply_text(
+            f"I don't know that timezone. Use a name like {examples} "
+            "(the list: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones)."
+        )
+        return
+    await message.reply_text(await _set_timezone(state, chat_id, name))
+
+
+TZ_CALLBACK_PREFIX = "tz:"
+
+
+def timezone_keyboard() -> InlineKeyboardMarkup:
+    """One button per ``config.TIMEZONE_EXAMPLES`` zone (``tz:<IANA name>``, well under the 64-byte callback limit)."""
+    names = list(config.TIMEZONE_EXAMPLES)
+    rows = [names[i:i + 2] for i in range(0, len(names), 2)]
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(name, callback_data=f"{TZ_CALLBACK_PREFIX}{name}") for name in row] for row in rows]
+    )
+
+
+async def _set_timezone(state: BotState, chat_id: int, name: str) -> str:
+    """Store a canonical timezone name; return the confirmation text."""
+    user = await asyncio.to_thread(pipeline.save_timezone, state.db_path, chat_id, name, state.clock(), state.tz)
+    at, _ = _user_time_and_zone(state, user)
+    logger.info("chat %s: timezone set", chat_id)
+    return f"Done: your timezone is {name}, the digest arrives at {at}: {_status(state, user)}."
+
+
+async def timezone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A tap on a /timezone button: the name is re-validated (callback data comes from the client)."""
+    state = _state(context)
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    name = delivery.resolve_timezone((query.data or "")[len(TZ_CALLBACK_PREFIX):])
+    if name is None:
+        await _answer(query)
+        return
+    try:
+        text = await _set_timezone(state, chat_id, name)
+    finally:
+        await _answer(query)
+    await _edit_quietly(query.edit_message_text(text), chat_id)
+
+
+PAUSED_TEXT = (
+    "Daily digest paused. Your topics and settings are kept, and /digest and questions still work. "
+    "Send /resume to get the daily digest again."
+)
+
+
+async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/pause: no more daily digests until /resume (settings kept; /digest and chat still work)."""
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    await asyncio.to_thread(pipeline.save_paused, state.db_path, chat_id, True, state.clock())
+    logger.info("chat %s: daily digest paused", chat_id)
+    await update.effective_message.reply_text(PAUSED_TEXT)
+
+
+async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/resume: the daily digest again (today's follows at the next tick if its time has passed)."""
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    user = await asyncio.to_thread(pipeline.save_paused, state.db_path, chat_id, False, state.clock())
+    at, zone = _user_time_and_zone(state, user)
+    logger.info("chat %s: daily digest resumed", chat_id)
+    await update.effective_message.reply_text(
+        f"Daily digest resumed, at {at} ({zone}): {_status(state, user)}. Send /pause to stop it again."
+    )
+
+
+def privacy_text() -> str:
+    """The /privacy statement. Keep it accurate when storage, logging or third parties change."""
+    return (
+        "<b>Privacy</b>\n\n"
+        "<b>What I store</b> about this chat: its chat id, when you joined and last used the bot, "
+        "your topics, your delivery time and timezone, whether the digest is paused, which digest "
+        "messages I sent you, and your questions and my answers (to keep the conversation going). "
+        "No names or usernames.\n\n"
+        "<b>Server logs</b> record your chat id and which commands or actions you used, never what "
+        f"you write. They are kept for {config.LOG_RETENTION_DAYS} days.\n\n"
+        "<b>Who else sees it</b>: your question, the recent conversation about the story and the "
+        "articles' text go to Google Gemini to write each answer. This bot uses Gemini's free tier, "
+        "where Google may use that content to improve its products. When a web search is needed, "
+        "a search query goes to Tavily.\n\n"
+        f"<b>How long</b>: questions, answers and the record of sent messages are deleted after "
+        f"{config.CHAT_TURN_RETENTION_DAYS} days. The rest stays until you delete it.\n\n"
+        "/forget deletes everything stored about this chat in the database, at once."
+    )
+
+
+async def privacy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/privacy: what's stored, what goes to third parties, retention, /forget."""
+    await update.effective_message.reply_text(privacy_text(), parse_mode=ParseMode.HTML)
+
+
+FORGET_CALLBACK_PREFIX = "forget:"
+FORGET_YES, FORGET_NO = "forget:yes", "forget:no"
+FORGET_CONFIRM = (
+    "This deletes everything I store about this chat: your topics and delivery settings, the record "
+    "of the digests I sent you, and your questions and answers. It can't be undone."
+)
+FORGOTTEN = "All your data is deleted. Send /start if you want to come back."
+FORGET_CANCELLED = "Nothing was deleted."
+FORGET_BUSY = "I'm still answering your question or sending your digest: try again once it's done."
+
+
+async def forget_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/forget: ask for confirmation with two buttons (``forget:yes`` / ``forget:no``)."""
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Delete everything", callback_data=FORGET_YES),
+        InlineKeyboardButton("Cancel", callback_data=FORGET_NO),
+    ]])
+    await update.effective_message.reply_text(FORGET_CONFIRM, reply_markup=keyboard)
+
+
+async def forget_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A tap on the /forget confirmation: delete the chat's data (yes) or not (no).
+
+    On yes: the user row, story messages and chat turns go in one
+    transaction, and the in-memory state about the chat too (gate cache,
+    ``turned_away``, chat queue), so the user's next message registers them
+    afresh (open mode; in allowlist mode an allowed chat is re-registered the
+    same way). Admins can forget too; ``sync_admins`` recreates their row at
+    the next start. Refused while a question is being answered or a digest
+    is being sent to the chat (``state.sending``): its exchange or story
+    messages would be recorded after the delete. The chat goes into
+    ``state.forgotten``, so a tick that read its recipients before the
+    delete skips it; the gate takes it out when the chat registers again. The buttons are removed afterwards
+    (the message is edited), so an old confirmation can't be tapped again.
+    """
+    state = _state(context)
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    if query.data == FORGET_NO:
+        await _answer(query)
+        await _edit_quietly(query.edit_message_text(FORGET_CANCELLED), chat_id)
+        return
+    if query.data != FORGET_YES:
+        await _answer(query)
+        return
+    if _queue_busy(state, chat_id) or chat_id in state.sending:
+        await _answer(query, FORGET_BUSY, alert=True)
+        return
+    try:
+        deleted = await asyncio.to_thread(pipeline.forget_user, state.db_path, chat_id)
+    finally:
+        await _answer(query)
+    state.seen.pop(chat_id, None)
+    state.turned_away.discard(chat_id)
+    state.chat_locks.pop(chat_id, None)
+    state.chat_waiting.pop(chat_id, None)
+    state.forgotten.add(chat_id)
+    for pending in state.pending.values():
+        pending.discard(chat_id)
+    logger.info(
+        "chat %s: data deleted (%d user, %d story messages, %d chat turns)",
+        chat_id, deleted.users, deleted.story_messages, deleted.chat_turns,
+    )
+    await _edit_quietly(query.edit_message_text(FORGOTTEN), chat_id)
+
+
+async def _edit_quietly(edit, chat_id: int) -> None:
+    """Await an edit of a bot message; a failure (too old, deleted) is only logged: the action is done."""
+    try:
+        await edit
+    except TelegramError:
+        logger.warning("chat %s: could not edit the confirmation message", chat_id, exc_info=True)
 
 
 def log_text_path(chat_id: int, path: str, story_id: int | None = None) -> None:
@@ -999,11 +1393,37 @@ async def ingest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         except Exception:
             logger.exception("ingest job failed")
-            return
-        logger.info(
-            "ingest job: %d new articles (%d duplicates, %d without text), %d indexed",
-            report.new, report.duplicate, report.no_text, report.indexed,
+        else:
+            logger.info(
+                "ingest job: %d new articles (%d duplicates, %d without text), %d indexed",
+                report.new, report.duplicate, report.no_text, report.indexed,
+            )
+    await prune_history(state)  # even after a failed ingest: retention doesn't depend on the feeds
+
+
+async def prune_history(state: BotState) -> None:
+    """Delete chat history older than ``CHAT_TURN_RETENTION_DAYS``, at most once per server day.
+
+    Run from the ingest job (every few hours, so at least once a day) rather
+    than a job of its own: two ``DELETE`` statements don't need their own
+    schedule. A failure is logged and retried at the next ingest run.
+    """
+    now = state.clock()
+    today = now.astimezone(state.tz).date()
+    if state.pruned_on == today:
+        return
+    try:
+        turns, messages = await asyncio.to_thread(
+            pipeline.prune_chat_history, state.db_path, now, config.CHAT_TURN_RETENTION_DAYS
         )
+    except Exception:
+        logger.exception("pruning the chat history failed")
+        return
+    state.pruned_on = today
+    logger.info(
+        "retention: deleted %d chat turns and %d story messages older than %d days",
+        turns, messages, config.CHAT_TURN_RETENTION_DAYS,
+    )
 
 
 def topic_recipients(state: BotState, users: Sequence[db.User], topic: Topic) -> list[int]:
@@ -1020,41 +1440,203 @@ def topic_recipients(state: BotState, users: Sequence[db.User], topic: Topic) ->
 
 
 async def digest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """The daily digest: each topic built if needed (one LLM call each) and sent to the users who chose it.
+    """The delivery tick (every ``DIGEST_TICK_MINUTES``): the daily digest for every user now due.
 
-    Topics are handled one after the other (build, then send), so the first
-    topic arrives while the next one is being written. A topic nobody gets
-    is skipped before the build, so it costs no LLM call. Each digest is
-    built once per topic and day and shared by all its recipients. Users are
-    re-read per topic, so one who blocked the bot during the previous
-    topic's send isn't tried again.
+    A user is due when their local time has reached their delivery time and
+    they haven't had today's digest (``delivery.is_due``). For each topic,
+    the due users who get it are its recipients; a topic nobody due gets is
+    skipped before the build, so it costs no LLM call, and an idle tick
+    (nobody due) only reads the users table. Each digest is built once per
+    topic and server day and shared by all its recipients; before
+    ``DIGEST_EARLIEST_BUILD_TIME`` the previous day's is sent instead of
+    building (``topic_messages(scheduled=True)``).
+
+    **Crash-safe without duplicates or misses.** Before sending a topic, the
+    chats that already have ``story_messages`` rows for that digest are
+    skipped (``pipeline.chats_already_sent``, one query per topic), and
+    ``last_digest_on`` is written once, at the end of the run, for the chats
+    that got (or already had) at least one topic. A crash mid-run therefore
+    leaves those chats due: the restarted bot's next tick sends each of them
+    only the topics they're missing. Side effect: a topic the user already
+    got by ``/digest`` today isn't sent again by the tick. A digest with no
+    stories (a bare header) can't be detected and may be sent twice.
+    Users are re-read per topic, so one who blocked the bot during the
+    previous topic isn't tried again; a chat that ``/forget``s mid-run is
+    skipped (``state.forgotten``).
+
+    **A topic that fails to build** (Gemini down) is retried for its
+    recipients at the next ticks (``state.pending``, see ``_topic_failed``):
+    after ``DIGEST_BUILD_RETRY_TICKS`` failed ticks, or when the server day
+    ends, they get a one-line note pointing to ``/digest <topic>`` instead.
+    A user who got none of their topics isn't marked, so they're simply due
+    again at the next tick; one who got some is marked and owed only the
+    failed topic. Pending retries live in memory: a restart drops them.
 
     Sending is sequential, ``TELEGRAM_SEND_INTERVAL_SECONDS`` apart, so the
     bot stays near 3 messages/s overall, far under Telegram's ~30/s
-    broadcast limit; the cost is time (100 users x ~6 messages x 3 topics is
-    roughly 10-15 minutes). ``digest_lock`` is only held while building, so
-    a ``/digest`` meanwhile isn't held up by the send.
+    broadcast limit; the cost is time (100 users due at once x ~6 messages x
+    3 topics is roughly 10-15 minutes). A tick still running when the next
+    fires is skipped (``delivery_lock``); the next one catches up.
+    ``digest_lock`` is only held while building, so a ``/digest`` meanwhile
+    isn't held up by the send.
     """
     state = _state(context)
-    sent, skipped, chats = 0, 0, set()
+    if state.delivery_lock.locked():
+        logger.info("digest tick: the previous tick is still sending, this one is skipped")
+        return
+    async with state.delivery_lock:
+        await _deliver_due(context.bot, state)
+
+
+async def _deliver_due(bot, state: BotState) -> None:
+    """The work of one ``digest_job`` tick (called with ``delivery_lock`` held)."""
+    now = state.clock()
+    server_day = now.astimezone(state.tz).date()
+    default_time = _default_send_time()
+    await _expire_pending(bot, state, server_day)
+    marks: dict[int, date] = {}  # chat id -> local day, written at the end of the run
+    sent, skipped, any_due = 0, 0, False
     for topic in state.topics:
         try:
             users = await asyncio.to_thread(pipeline.list_active_users, state.db_path)
         except Exception:
             logger.exception("%s: could not list the digest's recipients", topic.key)
             continue
-        recipients = topic_recipients(state, users, topic)
+        eligible = {u.chat_id: u for u in users if not u.paused}
+        due = [u for u in eligible.values() if delivery.is_due(u, now, default_time=default_time, default_tz=state.tz)]
+        due_days = {u.chat_id: delivery.local_today(u, now, state.tz) for u in due}
+        any_due = any_due or bool(due)
+        recipients = topic_recipients(state, due, topic)
+        key = (server_day, topic.key)
+        pending = state.pending.get(key)
+        if pending is not None:
+            # owed from a failed tick: still active, unpaused and getting this topic
+            still = set(topic_recipients(state, list(eligible.values()), topic))
+            recipients += sorted(c for c in pending.chats if c in still and c not in recipients)
         if not recipients:
-            logger.info("%s: no recipients, digest not built", topic.key)
+            # every idle tick would log this for each topic: INFO only when someone is due
+            logger.log(logging.INFO if due else logging.DEBUG, "%s: no recipients, digest not built", topic.key)
+            state.pending.pop(key, None)
             skipped += 1
             continue
-        if await deliver_topic(context.bot, state, topic, recipients):
-            sent += 1
-            chats.update(recipients)
-    logger.info(
-        "digest job: %d/%d topics sent, %d recipients (%d topics skipped, no recipients)",
-        sent, len(state.topics), len(chats), skipped,
+        messages = await topic_messages(bot, state, topic, scheduled=True)
+        if messages is None:
+            marks.update(await _topic_failed(bot, state, topic, key, recipients, eligible, now))
+            continue
+        state.pending.pop(key, None)
+        sent += 1
+        try:
+            already = await asyncio.to_thread(pipeline.chats_already_sent, state.db_path, messages)
+        except Exception:
+            logger.exception("%s: could not check who already has this digest", topic.key)
+            already = set()
+        for chat_id in recipients:
+            if chat_id in already and chat_id in due_days:
+                marks.setdefault(chat_id, due_days[chat_id])  # they have it: the day counts
+        todo = [c for c in recipients if c not in already]
+        if len(todo) < len(recipients):
+            logger.info("%s: %d chats already have this digest, skipped", topic.key, len(recipients) - len(todo))
+
+        async def record(chat_id: int, due_days: dict[int, date] = due_days) -> None:
+            if chat_id in due_days:  # a pending retry was due (and recorded) in an earlier tick
+                marks.setdefault(chat_id, due_days[chat_id])
+
+        await send_topic(bot, state, topic, messages, todo, on_delivered=record)
+    # written once, after every topic: a crash before this leaves the chats due,
+    # and the next tick sends each only what it's missing (chats_already_sent)
+    try:
+        await asyncio.to_thread(pipeline.mark_delivered, state.db_path, sorted(marks.items()))
+    except Exception:
+        # the digests arrived; the next tick skips the topics they have
+        logger.exception("digest tick: could not record the deliveries of %d chats", len(marks))
+    logger.log(
+        logging.INFO if any_due or state.pending else logging.DEBUG,
+        "digest tick: %d/%d topics sent, %d chats served (%d topics skipped, no recipients, %d pending)",
+        sent, len(state.topics), len(marks), skipped, len(state.pending),
     )
+
+
+def build_failed_text(topic: Topic) -> str:
+    return f"The {topic.label} digest couldn't be built today; try /digest {topic.key} later."
+
+
+async def _topic_failed(
+    bot, state: BotState, topic: Topic, key: tuple[date, str], recipients: Sequence[int],
+    users: dict[int, db.User], now: datetime,
+) -> dict[int, date]:
+    """A scheduled build failed: owe the topic to ``recipients``, or give up after too many failed ticks.
+
+    Giving up sends each owed chat ``build_failed_text`` (skipping chats
+    since paused or forgotten: ``users`` holds the active, unpaused ones)
+    and returns ``{chat: local day}`` for them, which the caller records as
+    delivered **at the end of its run** with the other chats, so their
+    later topics in this run still go out, and a user whose only topic
+    failed isn't retried and told again and again (they can ``/digest`` it
+    later). Returns ``{}`` while every owed chat still has tries left.
+    Counts are per chat (``PendingTopic.tries``): a user who becomes due
+    while the topic is already failing starts at one and gets their own
+    ``DIGEST_BUILD_RETRY_TICKS`` tries.
+    """
+    pending = state.pending.setdefault(key, PendingTopic())
+    for chat_id in pending.chats | set(recipients):
+        pending.tries[chat_id] = pending.tries_of(chat_id) + 1 if chat_id in pending.chats else 1
+    pending.chats.update(recipients)
+    pending.failures += 1
+    given_up = sorted(c for c in pending.chats if pending.tries_of(c) >= config.DIGEST_BUILD_RETRY_TICKS)
+    logger.warning(
+        "%s: scheduled build failed (tick %d), %d chats waiting, giving up for %d (after %d tries)",
+        topic.key, pending.failures, len(pending.chats), len(given_up), config.DIGEST_BUILD_RETRY_TICKS,
+    )
+    if not given_up:
+        return {}
+    for chat_id in given_up:
+        pending.discard(chat_id)
+    if not pending.chats:
+        del state.pending[key]
+    chats = [c for c in given_up if c in users]
+    notified = await _send_build_failed(bot, state, topic, chats)
+    return {c: delivery.local_today(users[c], now, state.tz) for c in notified}
+
+
+async def _expire_pending(bot, state: BotState, server_day: date) -> None:
+    """At the server's day change, tell the chats still owed a topic from the previous day, and forget it.
+
+    Chats since paused, deactivated or deleted aren't told.
+    """
+    stale = [k for k in state.pending if k[0] != server_day]
+    if not stale:
+        return
+    try:
+        users = await asyncio.to_thread(pipeline.list_active_users, state.db_path)
+    except Exception:
+        logger.exception("could not list the users owed a failed topic: notes not sent")
+        users = []
+    reachable = {u.chat_id for u in users if not u.paused}
+    for key in stale:
+        pending = state.pending.pop(key)
+        topic = state.topic(key[1])
+        if topic is not None:
+            await _send_build_failed(bot, state, topic, sorted(pending.chats & reachable))
+
+
+async def _send_build_failed(bot, state: BotState, topic: Topic, chat_ids: Sequence[int]) -> list[int]:
+    """Send ``build_failed_text`` to each chat; return those it reached (one failure never stops the others)."""
+    reached = []
+    for chat_id in chat_ids:
+        if chat_id in state.forgotten:
+            continue
+        try:
+            await bot.send_message(chat_id, build_failed_text(topic))
+        except Forbidden:
+            await mark_unreachable(state, chat_id, topic.key)
+            continue
+        except Exception:
+            logger.exception("%s: could not tell chat %s the build failed", topic.key, chat_id)
+            continue
+        reached.append(chat_id)
+        await asyncio.sleep(config.TELEGRAM_SEND_INTERVAL_SECONDS)
+    logger.info("%s: told %d chats the digest couldn't be built", topic.key, len(reached))
+    return reached
 
 
 # --- errors and lifecycle --------------------------------------------------
@@ -1080,9 +1662,11 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def post_init(application: Application) -> None:
     """Open the shared resources once the event loop runs: DB schema and users, the Qdrant client, the LLM."""
     state: BotState = application.bot_data[STATE_KEY]
-    await asyncio.to_thread(pipeline.init_database, state.db_path)
+    added = await asyncio.to_thread(pipeline.init_database, state.db_path)
+    # switch-day fix (see init_users), only on the start that adds last_digest_on
+    switch_tz = state.tz if "last_digest_on" in added.get("users", []) else None
     state.seen = await asyncio.to_thread(
-        pipeline.init_users, state.db_path, sorted(state.admin_chat_ids), state.clock()
+        pipeline.init_users, state.db_path, sorted(state.admin_chat_ids), state.clock(), switch_tz
     )
     state.qdrant_client = state.qdrant_factory()
     state.qdrant = LockedQdrant(state.qdrant_client, state.qdrant_lock)
@@ -1098,7 +1682,13 @@ async def post_init(application: Application) -> None:
             [
                 BotCommand("digest", "Today's digest of your topics (or /digest <topic>)"),
                 BotCommand("topics", "Choose your topics"),
+                BotCommand("time", "When your daily digest arrives (/time 07:30)"),
+                BotCommand("timezone", "Your timezone (/timezone Europe/London)"),
+                BotCommand("pause", "Stop the daily digest"),
+                BotCommand("resume", "Restart the daily digest"),
                 BotCommand("sources", "Feeds per topic"),
+                BotCommand("privacy", "What is stored and who sees it"),
+                BotCommand("forget", "Delete all your data"),
                 BotCommand("help", "What this bot does"),
             ]
         )
@@ -1123,12 +1713,19 @@ async def post_shutdown(application: Application) -> None:
 
 
 def schedule_jobs(application: Application, state: BotState) -> None:
-    """Register the repeating ingest job and the daily digest job."""
+    """Register the repeating ingest job and the digest tick (every ``DIGEST_TICK_MINUTES``, on the quarter hour).
+
+    The tick's first run is the next quarter hour after now (an aware UTC
+    datetime: APScheduler's interval trigger then keeps that alignment
+    without drift). Users due while the bot was down are caught up by the
+    first tick, so no "run on start" is needed.
+    """
     interval = timedelta(hours=config.INGEST_EVERY_HOURS)
     first = timedelta(seconds=config.INGEST_FIRST_DELAY_SECONDS) if config.RUN_INGEST_ON_START else interval
     application.job_queue.run_repeating(ingest_job, interval=interval, first=first, name="ingest")
-    send_at = parse_send_time(config.DIGEST_SEND_TIME, state.tz)
-    application.job_queue.run_daily(digest_job, time=send_at, name="daily-digest")
+    tick = timedelta(minutes=config.DIGEST_TICK_MINUTES)
+    first_tick = delivery.next_tick(state.clock(), config.DIGEST_TICK_MINUTES)
+    application.job_queue.run_repeating(digest_job, interval=tick, first=first_tick, name="daily-digest")
 
 
 def chat_gemini_client() -> GeminiClient:
@@ -1214,8 +1811,16 @@ def build_application(
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("topics", topics_command))
     application.add_handler(CallbackQueryHandler(topic_callback, pattern=f"^{TOPIC_CALLBACK_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(forget_callback, pattern=f"^{FORGET_CALLBACK_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(timezone_callback, pattern=f"^{TZ_CALLBACK_PREFIX}"))
     application.add_handler(CallbackQueryHandler(stale_callback))
     application.add_handler(CommandHandler("sources", sources_command))
+    application.add_handler(CommandHandler("time", time_command))
+    application.add_handler(CommandHandler("timezone", timezone_command))
+    application.add_handler(CommandHandler("pause", pause_command))
+    application.add_handler(CommandHandler("resume", resume_command))
+    application.add_handler(CommandHandler("privacy", privacy_command))
+    application.add_handler(CommandHandler("forget", forget_command))
     # block=False: a build can take minutes; other updates keep being handled meanwhile
     application.add_handler(CommandHandler("digest", digest_command, block=False))
     # block=False: an answer is a Gemini call (seconds to a minute). New
