@@ -2016,7 +2016,13 @@ def schedule_jobs(application: Application, state: BotState) -> None:
     """
     interval = timedelta(hours=config.INGEST_EVERY_HOURS)
     first = timedelta(seconds=config.INGEST_FIRST_DELAY_SECONDS) if config.RUN_INGEST_ON_START else interval
-    application.job_queue.run_repeating(ingest_job, interval=interval, first=first, name="ingest")
+    # misfire_grace_time=None: run a late ingest rather than skip it. Jobs are
+    # scheduled here, before post_init loads Qdrant and the embedding model; on
+    # a small VM that takes longer than INGEST_FIRST_DELAY_SECONDS, and
+    # APScheduler's default 1 s grace silently dropped the first ingest.
+    application.job_queue.run_repeating(
+        ingest_job, interval=interval, first=first, name="ingest", job_kwargs={"misfire_grace_time": None}
+    )
     tick = timedelta(minutes=config.DIGEST_TICK_MINUTES)
     first_tick = delivery.next_tick(state.clock(), config.DIGEST_TICK_MINUTES)
     application.job_queue.run_repeating(digest_job, interval=tick, first=first_tick, name="daily-digest")
