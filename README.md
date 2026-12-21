@@ -25,7 +25,7 @@ flowchart LR
 |---|---|
 | **Ingest** | RSS → full-text extraction (trafilatura) → dedupe by normalized URL and content hash → SQLite. 99% of full-text sources give ≥500 characters. |
 | **Index** | Local FastEmbed embeddings (`BAAI/bge-small-en-v1.5`, 384-d) plus BM25 sparse vectors in embedded Qdrant, fused with Reciprocal Rank Fusion. |
-| **Cluster** | Agglomerative clustering on cosine distance over a 36 h window. The threshold was **chosen by an evaluation**: LLM-labelled pairs checked by a human, then a sweep picked by F0.5 (precision 0.92). Precision matters more because a wrong merge corrupts a summary. |
+| **Cluster** | Agglomerative clustering on cosine distance over a 36 h window. The threshold was **chosen by an evaluation**: LLM-labelled pairs checked by me, then a sweep picked by F0.5 (precision 0.92). Precision matters more because a wrong merge corrupts a summary. |
 | **Digest** | One Gemini call per topic with a Pydantic `response_schema`. Cited article IDs are validated, so the output is always well-formed and grounded. |
 | **Chat** | Reply-to-story RAG over the cluster's articles, archive hybrid search and recent turns. When the answer needs fresher facts, a two-stage Tavily web search runs (daily cap). Questions are queued per chat (FIFO). |
 | **Product** | Open sign-up up to a user cap, an inline topic picker, per-user delivery time and timezone, `/pause`, `/privacy`, `/forget`, and fair-use caps per user and globally so free-tier quotas can't be exhausted. Admins get `/stats`. |
