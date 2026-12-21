@@ -894,7 +894,7 @@ def test_build_application_without_jobs_schedules_nothing(tmp_path):
 def test_build_application_with_jobs_schedules_ingest_and_digest(tmp_path):
     application = build(tmp_path / "x.sqlite")
 
-    assert {job.name for job in application.job_queue.jobs()} == {"ingest", "daily-digest"}
+    assert {job.name for job in application.job_queue.jobs()} == {"ingest", "ingest-on-start", "daily-digest"}
 
 
 def test_parse_send_time_is_aware_in_the_timezone():
@@ -4557,12 +4557,18 @@ def test_schedule_jobs_runs_the_tick_every_quarter_hour_from_the_next_one(tmp_pa
     assert job.job.trigger.start_date == utc(2026, 12, 15, 10, 15)
 
 
-def test_schedule_jobs_runs_a_late_first_ingest_instead_of_skipping_it(tmp_path):
+
+def test_schedule_jobs_runs_ingest_once_at_start_even_when_late_then_every_interval(tmp_path):
     # post_init (Qdrant + embedding model) can outlast INGEST_FIRST_DELAY_SECONDS
-    # on a small VM; with APScheduler's default 1 s grace the first ingest was dropped.
+    # on a small VM: the start-up ingest must be a one-off job with no misfire
+    # limit, so it runs late rather than being pushed a whole interval later.
     application = build(tmp_path / "x.sqlite")
+    jobs = {j.name: j for j in application.job_queue.jobs()}
 
-    job = next(j for j in application.job_queue.jobs() if j.name == "ingest")
+    start = jobs["ingest-on-start"]
+    assert start.callback is app.ingest_job
+    assert start.job.misfire_grace_time is None
 
-    assert job.callback is app.ingest_job
-    assert job.job.misfire_grace_time is None
+    repeating = jobs["ingest"]
+    assert repeating.callback is app.ingest_job
+    assert repeating.job.trigger.interval == timedelta(hours=config.INGEST_EVERY_HOURS)

@@ -2007,7 +2007,7 @@ async def post_shutdown(application: Application) -> None:
 
 
 def schedule_jobs(application: Application, state: BotState) -> None:
-    """Register the repeating ingest job and the digest tick (every ``DIGEST_TICK_MINUTES``, on the quarter hour).
+    """Register the ingest jobs (one at start, then every ``INGEST_EVERY_HOURS``) and the digest tick (every ``DIGEST_TICK_MINUTES``, on the quarter hour).
 
     The tick's first run is the next quarter hour after now (an aware UTC
     datetime: APScheduler's interval trigger then keeps that alignment
@@ -2015,14 +2015,20 @@ def schedule_jobs(application: Application, state: BotState) -> None:
     first tick, so no "run on start" is needed.
     """
     interval = timedelta(hours=config.INGEST_EVERY_HOURS)
-    first = timedelta(seconds=config.INGEST_FIRST_DELAY_SECONDS) if config.RUN_INGEST_ON_START else interval
-    # misfire_grace_time=None: run a late ingest rather than skip it. Jobs are
-    # scheduled here, before post_init loads Qdrant and the embedding model; on
-    # a small VM that takes longer than INGEST_FIRST_DELAY_SECONDS, and
-    # APScheduler's default 1 s grace silently dropped the first ingest.
-    application.job_queue.run_repeating(
-        ingest_job, interval=interval, first=first, name="ingest", job_kwargs={"misfire_grace_time": None}
-    )
+    application.job_queue.run_repeating(ingest_job, interval=interval, first=interval, name="ingest")
+    if config.RUN_INGEST_ON_START:
+        # A separate one-off job, not run_repeating(first=delay): jobs are added
+        # here, before post_init loads Qdrant and the embedding model, and
+        # APScheduler computes a pending interval job's first run when the
+        # scheduler starts. On a slow VM the delay had passed by then, so the
+        # first run moved a whole interval later. A one-off job that is late
+        # still runs (misfire_grace_time=None); ingest_lock prevents overlap.
+        application.job_queue.run_once(
+            ingest_job,
+            when=timedelta(seconds=config.INGEST_FIRST_DELAY_SECONDS),
+            name="ingest-on-start",
+            job_kwargs={"misfire_grace_time": None},
+        )
     tick = timedelta(minutes=config.DIGEST_TICK_MINUTES)
     first_tick = delivery.next_tick(state.clock(), config.DIGEST_TICK_MINUTES)
     application.job_queue.run_repeating(digest_job, interval=tick, first=first_tick, name="daily-digest")
