@@ -1,0 +1,35 @@
+# Briefly on one host: docker compose up -d --build   (runbook: docs/deploy.md)
+services:
+  bot:
+    build: .
+    image: briefly:latest
+    restart: unless-stopped
+    # secrets (GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, ADMIN_CHAT_IDS, ...); never baked into the image
+    env_file: .env
+    volumes:
+      # SQLite, embedded Qdrant and the FastEmbed model cache; must be owned by uid 1000
+      - ./data:/app/data
+    # PTB stops polling and the JobQueue on SIGTERM; leave time for a running
+    # job (ingest, digest) to finish before Docker sends SIGKILL
+    stop_grace_period: 30s
+    # tini as PID 1: forwards signals and reaps zombies
+    init: true
+    # No ports: long polling makes outbound requests only.
+    #
+    # No mem_limit on purpose: loading the embedding model (FastEmbed/onnxruntime)
+    # peaks at a few hundred MB. On a 1 GB host a hard limit would OOM-kill the
+    # bot at that peak rather than protect anything; the 2 GB swap file from the
+    # runbook is the safety net there. An Oracle A1 VM has RAM to spare.
+    #
+    # Log retention: /privacy promises logs are deleted after LOG_RETENTION_DAYS
+    # (14). This is a *size* cap (3 x 10 MB, compressed by the local driver):
+    # the bot logs a few hundred KB a day, so rotation drops old lines well
+    # before 14 days, but not strictly by age. Logs also go away with the
+    # container on `docker compose up --build`/`down`. To enforce 14 days
+    # strictly, use `driver: journald` and set MaxRetentionSec=14day in
+    # /etc/systemd/journald.conf on the host (then restart systemd-journald).
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
