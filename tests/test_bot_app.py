@@ -791,7 +791,7 @@ def test_post_init_opens_resources_and_sets_menu(state, tmp_path):
         assert spy.real.collection_exists(config.COLLECTION)  # ensure_collection ran
         assert state.llm.model == "from-factory"
         assert [c.command for c in bot.commands] == [
-            "digest", "topics", "time", "timezone", "pause", "resume", "sources", "privacy", "forget", "help",
+            "start", "digest", "topics", "time", "timezone", "pause", "resume", "sources", "privacy", "forget", "help",
         ]
     finally:
         spy.real.close()

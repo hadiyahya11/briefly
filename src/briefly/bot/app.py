@@ -1957,6 +1957,8 @@ async def post_init(application: Application) -> None:
 
 
 PUBLIC_COMMANDS = (
+    # listed so returning users find it too (Telegram's START button only shows in a new chat)
+    BotCommand("start", "Welcome and topic picker"),
     BotCommand("digest", "Today's digest of your topics (or /digest <topic>)"),
     BotCommand("topics", "Choose your topics"),
     BotCommand("time", "When your daily digest arrives (/time 07:30)"),
