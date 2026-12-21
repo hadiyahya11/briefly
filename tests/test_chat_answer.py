@@ -1176,3 +1176,162 @@ def test_web_logs_never_contain_question_or_query(conn, search, caplog, case):
     assert SECRET_Q not in caplog.text
     assert SECRET_S not in caplog.text
     assert "web_trigger=flag" in info_line(caplog)
+
+
+# --- per-user web allowance and usage counters (M6 step 3) ---------------------------------
+
+
+def test_web_not_allowed_is_capped_without_search_or_global_cap(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    cap = DailyCap(5)
+    llm = FakeLLM([flag_reply()])
+
+    result = ask_web(conn, sent, llm, web, web_cap=cap, allow_web=False)
+
+    assert result.web_search == "capped"
+    assert web.queries == []
+    assert cap.used(NOW) == 0 and cap.used(NOW, general=True) == 0
+    assert llm.call_count == 1
+    assert result.answer == "First answer."
+
+
+def test_web_not_allowed_flagged_answer_gets_the_unavailable_note(conn, search):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([flag_reply()]), FakeSearch(), allow_web=False)
+
+    assert result.web_search_unavailable is True
+
+
+def test_web_not_allowed_general_answer_gets_no_note(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+
+    result = ask_web(conn, sent, FakeLLM([reply(source="general")]), web, allow_web=False)
+
+    assert result.web_search == "capped"
+    assert web.queries == []
+    assert result.web_search_unavailable is False
+
+
+def test_web_not_allowed_without_search_function_stays_disabled(conn, search):
+    sent = sent_story(conn)
+
+    assert ask_web(conn, sent, FakeLLM([flag_reply()]), None, allow_web=False).web_search == "disabled"
+
+
+def test_web_not_allowed_answer_from_articles_is_not_needed(conn, search):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([reply()]), FakeSearch(), allow_web=False)
+
+    assert result.web_search == "not-needed"
+
+
+def test_web_slow_first_call_is_skipped_even_when_not_allowed(conn, search):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([flag_reply()]), FakeSearch(), allow_web=False,
+                     clock=Ticks(100.0, 131.0), skip_after_seconds=30)
+
+    assert result.web_search == "skipped"
+
+
+def test_web_allowed_by_default_searches(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+
+    result = ask_web(conn, sent, FakeLLM([flag_reply(), web_reply(web_cited=[1])]), web)
+
+    assert result.web_search == "used"
+    assert web.queries == ["artemis launch date"]
+
+
+# llm_calls
+
+
+def test_llm_calls_is_one_without_a_search(conn, search):
+    sent = sent_story(conn)
+
+    assert ask_web(conn, sent, FakeLLM([reply()]), FakeSearch()).llm_calls == 1
+
+
+def test_llm_calls_is_two_after_a_successful_second_stage(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, FakeSearch())
+
+    assert result.llm_calls == 2 == llm.call_count
+
+
+@pytest.mark.parametrize("error", [LLMError("Gemini busy"), RuntimeError("bug"), {"answer": "missing fields"}])
+def test_llm_calls_is_two_when_the_second_stage_fails(conn, search, error):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([flag_reply(), error]), FakeSearch())
+
+    assert result.web_search == "failed"
+    assert result.llm_calls == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["disabled", "capped", "not-allowed", "skipped", "search-failed", "empty"],
+)
+def test_llm_calls_is_one_when_no_second_stage_ran(conn, search, case):
+    sent = sent_story(conn)
+    web = {"disabled": None, "search-failed": FakeSearch(error=WebSearchError("x")),
+           "empty": FakeSearch(results=[])}.get(case, FakeSearch())
+    kwargs = {
+        "capped": {"web_cap": DailyCap(0)},
+        "not-allowed": {"allow_web": False},
+        "skipped": {"clock": Ticks(0.0, 100.0), "skip_after_seconds": 30},
+    }.get(case, {})
+
+    result = ask_web(conn, sent, FakeLLM([flag_reply()]), web, **kwargs)
+
+    assert result.llm_calls == 1
+
+
+# web_search_ran
+
+
+@pytest.mark.parametrize(
+    "status, ran",
+    [
+        ("used", True), ("empty", True), ("failed", True),
+        ("capped", False), ("skipped", False), ("disabled", False), ("not-needed", False),
+    ],
+)
+def test_web_search_ran_per_status(status, ran):
+    result = chat.ChatReply(answer="a", cited_ids=(), cited_articles=(), used_background=False, background_ids=(),
+                            prompt_chars=1, model="m", source="articles", needs_web_search=True, search_query="q",
+                            web_search=status)
+
+    assert result.web_search_ran is ran
+
+
+def test_chat_reply_default_llm_calls_is_one():
+    result = chat.ChatReply(answer="a", cited_ids=(), cited_articles=(), used_background=False, background_ids=(),
+                            prompt_chars=1, model="m", source="articles", needs_web_search=False, search_query="")
+
+    assert result.llm_calls == 1
+    assert result.web_search_ran is False
+
+
+@pytest.mark.parametrize(
+    "case, ran",
+    [("used", True), ("empty", True), ("search-failed", True), ("stage2-failed", True),
+     ("not-allowed", False), ("capped", False)],
+)
+def test_web_search_ran_from_answer_question(conn, search, case, ran):
+    sent = sent_story(conn)
+    web = {"empty": FakeSearch(results=[]), "search-failed": FakeSearch(error=WebSearchError("x"))}.get(case, FakeSearch())
+    second = LLMError("busy") if case == "stage2-failed" else web_reply(web_cited=[1])
+    kwargs = {"not-allowed": {"allow_web": False}, "capped": {"web_cap": DailyCap(0)}}.get(case, {})
+
+    result = ask_web(conn, sent, FakeLLM([flag_reply(), second]), web, **kwargs)
+
+    assert result.web_search_ran is ran
+    assert (web.queries != []) is ran

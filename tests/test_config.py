@@ -86,3 +86,38 @@ def test_no_ids_at_all_means_no_admins(load_config):
 )
 def test_access_mode_is_normalized(load_config, value, expected):
     assert load_config(ACCESS_MODE=value)["ACCESS_MODE"] == expected
+
+
+# --- chat models never share the digest's model (M6 step 3) ------------------------------
+
+
+@pytest.mark.parametrize("chat_models", [("gemini-x",), ("lite-a", "gemini-x"), ("lite-a", "lite-b", "gemini-x")])
+def test_check_chat_models_raises_when_the_digest_model_is_a_chat_model(chat_models):
+    with pytest.raises(ValueError, match="GEMINI_MODEL"):
+        config.check_chat_models("gemini-x", chat_models)
+
+
+def test_check_chat_models_passes_for_distinct_models():
+    assert config.check_chat_models("gemini-x", ("lite-a", "lite-b")) is None
+
+
+def test_check_chat_models_passes_for_the_current_config():
+    config.check_chat_models(config.GEMINI_MODEL, (config.CHAT_GEMINI_MODEL, *config.CHAT_GEMINI_FALLBACK_MODELS))
+
+
+def test_chat_fallback_models_exclude_the_digest_model():
+    assert config.GEMINI_MODEL not in config.CHAT_GEMINI_FALLBACK_MODELS
+    assert config.GEMINI_MODEL != config.CHAT_GEMINI_MODEL
+
+
+def test_config_import_fails_when_chat_falls_back_to_the_digest_model(tmp_path, monkeypatch):
+    """The check runs at import time: a config listing GEMINI_MODEL as a chat fallback can't load."""
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+    source = open(config.__file__, encoding="utf-8").read()
+    original = 'CHAT_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite",)'
+    assert original in source
+    broken = tmp_path / "config_broken.py"
+    broken.write_text(source.replace(original, 'CHAT_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", GEMINI_MODEL)'))
+
+    with pytest.raises(ValueError, match="must not be a chat model"):
+        runpy.run_path(str(broken))

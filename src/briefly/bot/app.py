@@ -23,6 +23,20 @@ blocks the bot is marked inactive on the next ``Forbidden`` and reactivated
 by their next message. ``/pause`` / ``/resume`` stop and restart the daily
 digest, ``/forget`` deletes the chat's data, ``/privacy`` says what's kept.
 
+Fair use (M6)
+-------------
+Chat runs on free tiers shared by everyone, so questions are capped per
+user and in total, per server day (``CHAT_QUESTIONS_PER_USER_PER_DAY``,
+``CHAT_QUESTIONS_TOTAL_PER_DAY``), and each user's web searches too
+(``WEB_SEARCHES_PER_USER_PER_DAY``, inside the global ``DailyCap``). The
+counters live in SQLite (``usage``), so restarts don't reset them. Checked
+in ``answer_reply`` before a question is queued (a refused question costs
+no lock, no "typing…" and no LLM call); counted in ``_answer_locked`` right
+before the LLM call, so refused and queue-full questions never count.
+Admins are counted but never limited, and ``/stats`` (admins only; anyone
+else gets the unknown-command reply) shows the day's numbers. Digests use a
+separate client and model and are never checked against these caps.
+
 A digest is sent as a header message and then **one message per story**,
 and each story message id is saved in ``story_messages``, so a reply to a
 story is answered from that story's articles (``answer_reply``, RAG in
@@ -92,6 +106,7 @@ from zoneinfo import ZoneInfo
 from qdrant_client import QdrantClient
 from telegram import (
     BotCommand,
+    BotCommandScopeChat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -115,6 +130,7 @@ from briefly import config, db
 from briefly.bot import delivery, pipeline
 from briefly.bot.format import format_chat_answer, split_message
 from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
+from briefly.chat import ChatReply
 from briefly.index.store import ensure_collection, get_client
 from briefly.llm.client import GeminiClient, LLMClient, LLMError
 from briefly.sources import Topic, load_sources
@@ -142,6 +158,24 @@ BOT_FULL = (
     "Please try again in a few days."
 )
 OPEN, ALLOWLIST = "open", "allowlist"  # config.ACCESS_MODES
+UNKNOWN_COMMAND = "Unknown command. /help lists what I can do."
+
+
+def user_cap_text() -> str:
+    """The reply once a user has asked their questions for the day (config read at call time, for tests)."""
+    return (
+        f"You've reached today's limit of {config.CHAT_QUESTIONS_PER_USER_PER_DAY} questions. "
+        f"It resets at midnight ({config.DIGEST_TIMEZONE}). The daily digest still arrives as usual."
+    )
+
+
+def global_cap_text() -> str:
+    """The reply once every user together has used the day's questions (the shared free-tier quota)."""
+    return (
+        "Briefly has answered its daily maximum of questions (it runs on a small free quota shared by "
+        f"everyone); try again tomorrow: the limit resets at midnight ({config.DIGEST_TIMEZONE}). "
+        "The daily digest still arrives as usual."
+    )
 
 # topic picker: callback data is "t:<topic key>" or "t:done" (Telegram allows 64 bytes)
 TOPIC_CALLBACK_PREFIX = "t:"
@@ -232,6 +266,14 @@ class BotState:
     # one being answered)
     chat_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
     chat_waiting: dict[int, int] = field(default_factory=dict)
+    started_at: datetime | None = None  # set in post_init, for /stats' uptime
+
+    def is_admin(self, chat_id: int) -> bool:
+        return chat_id in self.admin_chat_ids
+
+    def server_day(self, now: datetime | None = None) -> date:
+        """The server's day (``tz``, ``DIGEST_TIMEZONE``) of ``now`` (default: the clock): the usage counters' day."""
+        return (now if now is not None else self.clock()).astimezone(self.tz).date()
 
     def topic(self, key: str) -> Topic | None:
         return next((t for t in self.topics if t.key == key.lower()), None)
@@ -667,7 +709,9 @@ def help_text(state: BotState) -> str:
         "/forget: delete all your data\n"
         "/help: this message\n\n"
         f"By default the digest arrives every day at {config.DIGEST_SEND_TIME} "
-        f"({html.escape(config.DIGEST_TIMEZONE)}). Reply to a story message to ask about that story."
+        f"({html.escape(config.DIGEST_TIMEZONE)}). Reply to a story message to ask about that story "
+        f"(up to {config.CHAT_QUESTIONS_PER_USER_PER_DAY} questions a day, reset at midnight "
+        f"{html.escape(config.DIGEST_TIMEZONE)})."
     )
 
 
@@ -1050,7 +1094,8 @@ def privacy_text() -> str:
         "<b>Privacy</b>\n\n"
         "<b>What I store</b> about this chat: its chat id, when you joined and last used the bot, "
         "your topics, your delivery time and timezone, whether the digest is paused, which digest "
-        "messages I sent you, and your questions and my answers (to keep the conversation going). "
+        "messages I sent you, your questions and my answers (to keep the conversation going), and "
+        "how many questions, AI calls and web searches you used each day (for the daily limits). "
         "No names or usernames.\n\n"
         "<b>Server logs</b> record your chat id and which commands or actions you used, never what "
         f"you write. They are kept for {config.LOG_RETENTION_DAYS} days.\n\n"
@@ -1059,8 +1104,10 @@ def privacy_text() -> str:
         "where Google may use that content to improve its products. When a web search is needed, "
         "a search query goes to Tavily.\n\n"
         f"<b>How long</b>: questions, answers and the record of sent messages are deleted after "
-        f"{config.CHAT_TURN_RETENTION_DAYS} days. The rest stays until you delete it.\n\n"
-        "/forget deletes everything stored about this chat in the database, at once."
+        f"{config.CHAT_TURN_RETENTION_DAYS} days, the daily usage counts after {config.USAGE_RETENTION_DAYS} "
+        "days. The rest stays until you delete it.\n\n"
+        "/forget deletes everything stored about this chat in the database at once, except today's "
+        "question and search counts, which are kept until the end of the day so the daily limit still applies."
     )
 
 
@@ -1073,7 +1120,8 @@ FORGET_CALLBACK_PREFIX = "forget:"
 FORGET_YES, FORGET_NO = "forget:yes", "forget:no"
 FORGET_CONFIRM = (
     "This deletes everything I store about this chat: your topics and delivery settings, the record "
-    "of the digests I sent you, and your questions and answers. It can't be undone."
+    "of the digests I sent you, your questions and answers, and your usage counts. It can't be undone.\n\n"
+    "Today's question and search counts are kept until the end of the day, so the daily limit still applies."
 )
 FORGOTTEN = "All your data is deleted. Send /start if you want to come back."
 FORGET_CANCELLED = "Nothing was deleted."
@@ -1118,7 +1166,8 @@ async def forget_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _answer(query, FORGET_BUSY, alert=True)
         return
     try:
-        deleted = await asyncio.to_thread(pipeline.forget_user, state.db_path, chat_id)
+        # today's usage row stays (the daily caps must survive /forget + /start)
+        deleted = await asyncio.to_thread(pipeline.forget_user, state.db_path, chat_id, state.server_day())
     finally:
         await _answer(query)
     state.seen.pop(chat_id, None)
@@ -1129,8 +1178,8 @@ async def forget_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     for pending in state.pending.values():
         pending.discard(chat_id)
     logger.info(
-        "chat %s: data deleted (%d user, %d story messages, %d chat turns)",
-        chat_id, deleted.users, deleted.story_messages, deleted.chat_turns,
+        "chat %s: data deleted (%d user, %d story messages, %d chat turns, %d usage rows)",
+        chat_id, deleted.users, deleted.story_messages, deleted.chat_turns, deleted.usage,
     )
     await _edit_quietly(query.edit_message_text(FORGOTTEN), chat_id)
 
@@ -1242,6 +1291,13 @@ async def answer_reply(
     question is worse than waiting for it); only more than
     ``CHAT_MAX_QUEUED_PER_CHAT`` waiting ones are, to protect the free-tier
     quota from a flood.
+
+    Fair use: before queueing, a chat over its daily question cap (or the
+    bot over its global one) gets a polite refusal (``chat_cap_refusal``,
+    the fast path: no lock, no "typing…"). The question is only *counted*
+    when its answer starts, and the caps are checked again there, atomically
+    with the increment (``start_question``), so a question queued at 14/15
+    behind another is refused in its turn: the per-user cap is exact.
     """
     state = _state(context)
     message = update.effective_message
@@ -1257,6 +1313,12 @@ async def answer_reply(
     if len(question) > config.CHAT_MAX_QUESTION_CHARS:
         log_text_path(chat_id, "too-long", story_id)
         await message.reply_text(QUESTION_TOO_LONG)
+        return
+    refusal = await chat_cap_refusal(state, chat_id)
+    if refusal is not None:
+        path_name, text = refusal
+        log_text_path(chat_id, path_name, story_id)
+        await message.reply_text(text)
         return
 
     lock = state.chat_locks.setdefault(chat_id, asyncio.Lock())
@@ -1295,6 +1357,88 @@ async def answer_reply(
         typing.cancel()
 
 
+async def chat_cap_refusal(state: BotState, chat_id: int) -> tuple[str, str] | None:
+    """``(log path, reply)`` if ``chat_id`` may not ask another question today, else None.
+
+    Admins are never limited (and cost no database read here). One read in a
+    worker thread: the chat's counters and the day's totals. A failing read
+    lets the question through (fail open): the caps are a soft guard on a
+    quota, and a database that can't be read would fail the answer anyway.
+    """
+    if state.is_admin(chat_id):
+        return None
+    try:
+        mine, everyone = await asyncio.to_thread(pipeline.read_usage, state.db_path, chat_id, state.server_day())
+    except Exception:
+        logger.exception("chat %s: could not read the usage counters, question let through", chat_id)
+        return None
+    if mine.questions >= config.CHAT_QUESTIONS_PER_USER_PER_DAY:
+        return "user-cap", user_cap_text()
+    if everyone.questions >= config.CHAT_QUESTIONS_TOTAL_PER_DAY:
+        logger.warning("chat %s: global daily question cap reached (%d)", chat_id, everyone.questions)
+        return "global-cap", global_cap_text()
+    return None
+
+
+@dataclass(frozen=True)
+class QuestionStart:
+    """``start_question``'s verdict: a refusal ``(log path, reply)``, or go ahead with or without web search."""
+
+    refusal: tuple[str, str] | None = None
+    allow_web: bool = False
+
+
+async def start_question(state: BotState, chat_id: int, day: date) -> QuestionStart:
+    """Count a question whose answer starts now (1 question, 1 LLM call), if the caps allow it.
+
+    The exact check: the chat's lock is held, and ``pipeline.reserve_question``
+    reads the counters and increments them in one ``BEGIN IMMEDIATE``
+    transaction, so a question that waited in the queue while the user
+    reached the cap is refused here (same messages as ``chat_cap_refusal``,
+    no LLM call). The per-user cap is therefore exact. The global cap can
+    still be passed by at most the number of answers in flight at the
+    moment it's reached: each reserved its slot before the cap was hit, and
+    their second (web) calls are counted after.
+
+    Admins are counted but never refused, and may always search. The web
+    allowance is the chat's searches so far against
+    ``WEB_SEARCHES_PER_USER_PER_DAY`` (the lock keeps another question of
+    this chat from taking the last search in between). A failing write is
+    logged and the answer goes on, without web search for non-admins (fail
+    open on questions, closed on the scarcer search quota).
+    """
+    admin = state.is_admin(chat_id)
+    try:
+        status, usage = await asyncio.to_thread(
+            pipeline.reserve_question, state.db_path, chat_id, day,
+            per_user=None if admin else config.CHAT_QUESTIONS_PER_USER_PER_DAY,
+            total=None if admin else config.CHAT_QUESTIONS_TOTAL_PER_DAY,
+        )
+    except Exception:
+        logger.exception("chat %s: could not count the question", chat_id)
+        return QuestionStart(allow_web=admin)
+    if status == "user-cap":
+        return QuestionStart(refusal=("user-cap", user_cap_text()))
+    if status == "global-cap":
+        logger.warning("chat %s: global daily question cap reached (checked in the queue)", chat_id)
+        return QuestionStart(refusal=("global-cap", global_cap_text()))
+    return QuestionStart(allow_web=admin or usage.web_searches < config.WEB_SEARCHES_PER_USER_PER_DAY)
+
+
+async def record_answer_usage(state: BotState, chat_id: int, day: date, reply: ChatReply) -> None:
+    """Count what an answer cost beyond its first call: a web search that ran, a second LLM call. Failures are logged."""
+    web = int(reply.web_search_ran)
+    extra_calls = max(reply.llm_calls - 1, 0)
+    if not web and not extra_calls:
+        return
+    try:
+        await asyncio.to_thread(
+            pipeline.add_usage, state.db_path, chat_id, day, web_searches=web, llm_calls=extra_calls
+        )
+    except Exception:
+        logger.exception("chat %s: could not count the answer's web search", chat_id)
+
+
 def _leave_queue(state: BotState, chat_id: int) -> None:
     """One question fewer waiting in ``chat_id``'s queue (the entry is dropped at zero)."""
     left = state.chat_waiting.get(chat_id, 0) - 1
@@ -1312,22 +1456,43 @@ async def _answer_locked(
 
     ``typing`` is cancelled as soon as the answer is ready (the caller cancels
     it again on every other path; cancelling twice is harmless).
+
+    The question is counted here, right before the LLM call (``start_question``,
+    which also re-checks the caps and may refuse it), so a failed answer
+    still counts (the call may have used quota); the day is the server day
+    at this moment, also for the web search counted after.
     """
     chat_id = message.chat_id
+    day = state.server_day()
+    start = await start_question(state, chat_id, day)
+    if start.refusal is not None:
+        typing.cancel()
+        path_name, text = start.refusal
+        log_text_path(chat_id, path_name, sent.story.id)
+        await message.reply_text(text, do_quote=True)  # quoted: the user sees which queued question
+        return
     log_text_path(chat_id, path, sent.story.id)
+    allow_web = start.allow_web
     try:
         reply = await asyncio.to_thread(
             pipeline.answer_story_question,
             state.db_path, state.qdrant, state.chat_llm or state.llm, sent, question, asked_at,
-            web_search=state.web_search, web_cap=state.web_cap,
+            web_search=state.web_search, web_cap=state.web_cap, allow_web=allow_web,
         )
     except LLMError as exc:
         logger.error("chat %s: story %s: answer failed: %s", chat_id, sent.story.id, exc)
+        if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+            logger.error(
+                "chat models rate-limited or out of quota (HTTP 429): chat answers fail until it resets; "
+                "digests use %s, never one of the chat models (config.check_chat_models), on their own client",
+                config.GEMINI_MODEL,
+            )
         # quoted: with several questions queued, the user sees which one failed
         await message.reply_text(CHAT_UNAVAILABLE, do_quote=True)
         return
     finally:
         typing.cancel()
+    await record_answer_usage(state, chat_id, day, reply)
 
     text = format_chat_answer(
         reply.answer, reply.cited_articles, source=reply.source,
@@ -1373,7 +1538,99 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     message = update.effective_message
     if addressed_command(message.text, _bot_username(context)) is None:
         return
-    await message.reply_text("Unknown command. /help lists what I can do.")
+    await message.reply_text(UNKNOWN_COMMAND)
+
+
+# --- admin /stats (M6) -----------------------------------------------------
+
+
+def _plural(n: int, word: str) -> str:
+    """``(1, "chat")`` -> ``"1 chat"``, ``(3, "chat")`` -> ``"3 chats"``."""
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _duration(delta: timedelta) -> str:
+    """``timedelta`` -> ``"2 d 3 h 12 min"`` (minutes precision; ``"0 min"`` under a minute)."""
+    minutes = max(int(delta.total_seconds() // 60), 0)
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = [f"{days} d"] if days else []
+    if days or hours:
+        parts.append(f"{hours} h")
+    parts.append(f"{minutes} min")
+    return " ".join(parts)
+
+
+def stats_text(state: BotState, stats: pipeline.Stats, now: datetime) -> str:
+    """The ``/stats`` message (HTML): users, today's chat usage and caps, digests, pending builds, ingest, uptime.
+
+    Pure (no I/O): ``stats`` comes from SQLite (``pipeline.collect_stats``);
+    the web search counts and pending builds are in memory (``state``), so
+    the web line says "since start" when the bot started today.
+    """
+    tz = state.tz
+    users, usage, articles = stats.users, stats.usage, stats.articles
+    zone = html.escape(getattr(tz, "key", None) or str(tz))
+    lines = [
+        f"<b>Briefly stats</b> ({stats.day.isoformat()}, {zone})",
+        "",
+        f"<b>Users</b>: {users.total} ({users.active} active, {users.paused} paused); "
+        f"today {users.new_today} new, {users.seen_today} seen",
+        f"<b>Questions today</b>: {usage.questions} by {_plural(usage.users, 'user')} "
+        f"(global cap {usage.questions}/{config.CHAT_QUESTIONS_TOTAL_PER_DAY}, "
+        f"{config.CHAT_QUESTIONS_PER_USER_PER_DAY} per user)",
+        f"<b>Chat LLM calls today</b>: {usage.llm_calls}",
+    ]
+    cap = state.web_cap
+    since_start = state.started_at is not None and state.server_day(state.started_at) == stats.day
+    lines.append(
+        f"<b>Web searches today</b>: {cap.used(now)}/{cap.limit} (general {cap.used(now, general=True)}/"
+        f"{cap.general_limit}){' since start' if since_start else ''}; {usage.web_searches} counted per user "
+        f"(max {config.WEB_SEARCHES_PER_USER_PER_DAY} each)"
+    )
+    lines.append("<b>Digests today</b>:" if stats.digests else "<b>Digests today</b>: none built yet")
+    for d in stats.digests:
+        built = d.created_at.astimezone(tz).strftime("%H:%M")
+        lines.append(
+            f"• {html.escape(d.topic)}: {html.escape(d.model)}, built {built}, {_plural(d.recipients, 'chat')}"
+        )
+    if state.pending:
+        lines.append("<b>Pending failed builds</b>:")
+        for (day, key), pending in sorted(state.pending.items()):
+            lines.append(
+                f"• {html.escape(key)} ({day.isoformat()}): {_plural(len(pending.chats), 'chat')} waiting, "
+                f"{_plural(pending.failures, 'failed tick')}"
+            )
+    else:
+        lines.append("<b>Pending failed builds</b>: none")
+    per_topic = ", ".join(f"{html.escape(k)} {n}" for k, n in articles.per_topic.items())
+    last = articles.last_fetched_at.astimezone(tz).strftime("%Y-%m-%d %H:%M") if articles.last_fetched_at else "never"
+    lines.append(
+        f"<b>Articles</b>: {articles.total}{f' ({per_topic})' if per_topic else ''}, "
+        f"{articles.fetched_since} fetched today, last fetched {last}"
+    )
+    if state.started_at is not None:
+        started = state.started_at.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+        lines.append(f"<b>Uptime</b>: {_duration(now - state.started_at)} (since {started})")
+    else:
+        lines.append("<b>Uptime</b>: unknown")
+    return "\n".join(lines)
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/stats (admins only): today's numbers. Anyone else gets the unknown-command reply, so it stays hidden.
+
+    One worker-thread call with a few aggregate queries (``pipeline.collect_stats``).
+    """
+    state = _state(context)
+    chat_id = update.effective_chat.id
+    if not state.is_admin(chat_id):
+        await unknown_command(update, context)
+        return
+    now = state.clock()
+    stats = await asyncio.to_thread(pipeline.collect_stats, state.db_path, state.server_day(now), state.tz)
+    logger.info("chat %s: /stats", chat_id)
+    await update.effective_message.reply_text(stats_text(state, stats, now), parse_mode=ParseMode.HTML)
 
 
 # --- jobs ------------------------------------------------------------------
@@ -1402,28 +1659,42 @@ async def ingest_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def prune_history(state: BotState) -> None:
-    """Delete chat history older than ``CHAT_TURN_RETENTION_DAYS``, at most once per server day.
+    """Delete chat history older than ``CHAT_TURN_RETENTION_DAYS`` and old usage rows, at most once per server day.
 
     Run from the ingest job (every few hours, so at least once a day) rather
-    than a job of its own: two ``DELETE`` statements don't need their own
-    schedule. A failure is logged and retried at the next ingest run.
+    than a job of its own: a few ``DELETE`` statements don't need their own
+    schedule. The two prunes have their own ``try``, so one failing doesn't
+    skip the other; ``pruned_on`` is set only once both succeeded, so a
+    failure is retried at the next ingest run (re-running the other is harmless).
     """
     now = state.clock()
     today = now.astimezone(state.tz).date()
     if state.pruned_on == today:
         return
+    ok = True
     try:
         turns, messages = await asyncio.to_thread(
             pipeline.prune_chat_history, state.db_path, now, config.CHAT_TURN_RETENTION_DAYS
         )
     except Exception:
         logger.exception("pruning the chat history failed")
-        return
-    state.pruned_on = today
-    logger.info(
-        "retention: deleted %d chat turns and %d story messages older than %d days",
-        turns, messages, config.CHAT_TURN_RETENTION_DAYS,
-    )
+        ok = False
+    else:
+        logger.info(
+            "retention: deleted %d chat turns and %d story messages older than %d days",
+            turns, messages, config.CHAT_TURN_RETENTION_DAYS,
+        )
+    try:
+        usage_rows = await asyncio.to_thread(pipeline.prune_usage, state.db_path, today, config.USAGE_RETENTION_DAYS)
+    except Exception:
+        logger.exception("pruning the usage counters failed")
+        ok = False
+    else:
+        if usage_rows:
+            logger.info("retention: deleted %d usage rows (older than %d days, or of deleted chats' past days)",
+                        usage_rows, config.USAGE_RETENTION_DAYS)
+    if ok:
+        state.pruned_on = today
 
 
 def topic_recipients(state: BotState, users: Sequence[db.User], topic: Topic) -> list[int]:
@@ -1662,6 +1933,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def post_init(application: Application) -> None:
     """Open the shared resources once the event loop runs: DB schema and users, the Qdrant client, the LLM."""
     state: BotState = application.bot_data[STATE_KEY]
+    state.started_at = state.clock()
     added = await asyncio.to_thread(pipeline.init_database, state.db_path)
     # switch-day fix (see init_users), only on the start that adds last_digest_on
     switch_tz = state.tz if "last_digest_on" in added.get("users", []) else None
@@ -1677,27 +1949,49 @@ async def post_init(application: Application) -> None:
     state.web_search = state.web_search_factory() if state.web_search_factory is not None else None
     if state.web_search is None:
         logger.info("chat web search is disabled")
-    try:  # the "/" menu in Telegram clients; cosmetic, so a failure is only logged
-        await application.bot.set_my_commands(
-            [
-                BotCommand("digest", "Today's digest of your topics (or /digest <topic>)"),
-                BotCommand("topics", "Choose your topics"),
-                BotCommand("time", "When your daily digest arrives (/time 07:30)"),
-                BotCommand("timezone", "Your timezone (/timezone Europe/London)"),
-                BotCommand("pause", "Stop the daily digest"),
-                BotCommand("resume", "Restart the daily digest"),
-                BotCommand("sources", "Feeds per topic"),
-                BotCommand("privacy", "What is stored and who sees it"),
-                BotCommand("forget", "Delete all your data"),
-                BotCommand("help", "What this bot does"),
-            ]
-        )
-    except TelegramError:
-        logger.warning("could not set the bot's command menu", exc_info=True)
+    await set_command_menus(application.bot, state)
     logger.info(
         "bot ready: %d topics, %s access, %d active users (max %d), %d admins",
         len(state.topics), state.access_mode, len(state.seen), state.max_users, len(state.admin_chat_ids),
     )
+
+
+PUBLIC_COMMANDS = (
+    BotCommand("digest", "Today's digest of your topics (or /digest <topic>)"),
+    BotCommand("topics", "Choose your topics"),
+    BotCommand("time", "When your daily digest arrives (/time 07:30)"),
+    BotCommand("timezone", "Your timezone (/timezone Europe/London)"),
+    BotCommand("pause", "Stop the daily digest"),
+    BotCommand("resume", "Restart the daily digest"),
+    BotCommand("sources", "Feeds per topic"),
+    BotCommand("privacy", "What is stored and who sees it"),
+    BotCommand("forget", "Delete all your data"),
+    BotCommand("help", "What this bot does"),
+)
+ADMIN_COMMANDS = (BotCommand("stats", "Admin: today's usage and digests"),)
+
+
+async def set_command_menus(bot, state: BotState) -> None:
+    """The "/" menu in Telegram clients: the public commands for everyone, plus /stats in each admin's chat.
+
+    The admin menu uses a per-chat scope (``BotCommandScopeChat``), so only
+    admins see /stats. Cosmetic, so failures are only logged (one per admin:
+    Telegram refuses the scope for a chat that never started the bot).
+    A chat removed from ``ADMIN_CHAT_IDS`` keeps /stats in its menu (scoped
+    menus are only ever set here, never cleared), but the command itself
+    checks the current admin list and refuses it like any unknown command.
+    """
+    try:
+        await bot.set_my_commands(list(PUBLIC_COMMANDS))
+    except TelegramError:
+        logger.warning("could not set the bot's command menu", exc_info=True)
+    for chat_id in sorted(state.admin_chat_ids):
+        try:
+            await bot.set_my_commands(
+                [*PUBLIC_COMMANDS, *ADMIN_COMMANDS], scope=BotCommandScopeChat(chat_id)
+            )
+        except TelegramError:
+            logger.warning("could not set the admin command menu for chat %s", chat_id, exc_info=True)
 
 
 async def post_shutdown(application: Application) -> None:
@@ -1821,6 +2115,7 @@ def build_application(
     application.add_handler(CommandHandler("resume", resume_command))
     application.add_handler(CommandHandler("privacy", privacy_command))
     application.add_handler(CommandHandler("forget", forget_command))
+    application.add_handler(CommandHandler("stats", stats_command))  # admins only, checked inside
     # block=False: a build can take minutes; other updates keep being handled meanwhile
     application.add_handler(CommandHandler("digest", digest_command, block=False))
     # block=False: an answer is a Gemini call (seconds to a minute). New

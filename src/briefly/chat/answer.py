@@ -35,7 +35,9 @@ question, no loops. Whenever the search can't help (disabled, capped,
 skipped because the first call was already slow, failed, no results, or
 the second call fails for any reason), the first answer is
 returned as it is (``ChatReply.web_search``); the bot then says a web
-search would help but isn't available only if the model flagged it. The
+search would help but isn't available only if the model flagged it. A
+chat that used up its own daily searches (``allow_web=False``, the bot's
+per-user cap) is treated like the global cap: status "capped". The
 first call always runs without web results, so an answer purely from the
 articles costs one call and no search credit.
 
@@ -85,7 +87,9 @@ class ChatReply:
     ``web_search`` says what happened to the search; ``web_results_used``
     are the web results the final answer validly cited, for the links.
     ``prompt_chars`` and ``model`` describe the call that wrote ``answer``
-    (the second one when the web was used).
+    (the second one when the web was used). ``llm_calls`` is how many LLM
+    calls the answer made (1, or 2 when the second stage ran, even if it
+    failed): the bot's usage counters.
     """
 
     answer: str
@@ -101,6 +105,20 @@ class ChatReply:
     web_search: WebSearchStatus = "not-needed"
     web_results_used: tuple[WebResult, ...] = ()
     web_trigger: WebTrigger = "none"
+    llm_calls: int = 1
+
+    @property
+    def web_search_ran(self) -> bool:
+        """A search request was made for this answer (it may have cost a Tavily credit): the per-user counter.
+
+        "used" and "empty" ran; "failed" means the request failed after the
+        cap was taken, or the second LLM call failed after a successful
+        search (status reset to "failed"): a request was made either way.
+        The one "failed" without a request is a search with no query, which
+        can't happen from the bot (the fallback query includes the headline).
+        "capped", "skipped", "disabled" and "not-needed" made no request.
+        """
+        return self.web_search in ("used", "empty", "failed")
 
     @property
     def web_search_unavailable(self) -> bool:
@@ -330,6 +348,7 @@ def answer_question(
     now: datetime | None = None,
     web_search: WebSearch | None = None,
     web_cap: DailyCap | None = None,
+    allow_web: bool = True,
     search_on_general: bool = config.WEB_SEARCH_ON_GENERAL_KNOWLEDGE,
     skip_after_seconds: float = config.WEB_SEARCH_SKIP_AFTER_SECONDS,
     clock: Callable[[], float] = time.monotonic,
@@ -344,7 +363,9 @@ def answer_question(
     answer's (reconciled) source is "general" or "mixed", i.e. it relies on
     the model's own knowledge. When the first call alone took more than
     ``skip_after_seconds`` (``clock``, injectable for tests), there is no
-    search and no second call (status "skipped").
+    search and no second call (status "skipped"). ``allow_web=False`` (the
+    chat's own daily searches are used up) behaves like the global cap: no
+    search, status "capped", and the global ``web_cap`` isn't touched.
 
     Raises:
         LLMError: the first call failed or its answer was empty (a failing
@@ -393,6 +414,7 @@ def answer_question(
     status: WebSearchStatus = "not-needed"
     results: list[WebResult] = []
     web_model = "-"
+    llm_calls = 1
     if trigger != "none":
         stage1_seconds = clock() - started
         if stage1_seconds > skip_after_seconds:
@@ -401,6 +423,9 @@ def answer_question(
                 story_id, stage1_seconds, skip_after_seconds,
             )
             status = "skipped"
+        elif not allow_web and web_search is not None:
+            logger.info("story %s: web search skipped: this chat's daily web searches are used up", story_id)
+            status = "capped"
         else:
             status, results = search_for_answer(
                 web_search, web_cap, search_query, now=now, story_id=story_id, general=trigger == "general"
@@ -410,6 +435,7 @@ def answer_question(
     # Anything going wrong here (LLM, prompt building, validation, a bug) keeps
     # the first answer: the user must never lose an answer to the extra step.
     if status == "used":
+        llm_calls = 2  # counted even if it fails: the request may have reached the model
         try:
             web_prompt = prompt_for(results)
             second = llm.generate(web_prompt, ChatAnswer, system=CHAT_SYSTEM)
@@ -455,4 +481,5 @@ def answer_question(
         web_search=status,
         web_results_used=web_used,
         web_trigger=trigger,
+        llm_calls=llm_calls,
     )

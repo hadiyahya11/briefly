@@ -1766,3 +1766,469 @@ def test_prune_chat_history_pruned_message_is_no_longer_a_story(conn):
     db.prune_chat_history(conn, CUTOFF)
 
     assert db.get_story_for_message(conn, 1, 7) is None
+
+
+# --- M6 step 3: fair-use counters (usage) and admin stats ---------------------------------
+
+import threading  # noqa: E402
+
+TODAY = date(2026, 12, 15)
+YESTERDAY = date(2026, 12, 14)
+
+
+def usage_rows(conn, chat_id=None):
+    """``{(chat_id, day): (questions, web_searches, llm_calls)}`` straight from the table."""
+    query = "SELECT * FROM usage" + ("" if chat_id is None else " WHERE chat_id = ?")
+    params = () if chat_id is None else (chat_id,)
+    return {
+        (r["chat_id"], r["day"]): (r["questions"], r["web_searches"], r["llm_calls"])
+        for r in conn.execute(query, params)
+    }
+
+
+def test_init_db_creates_the_usage_table_keyed_by_chat_and_day(conn):
+    info = {r["name"]: r["pk"] for r in conn.execute("PRAGMA table_info(usage)")}
+
+    assert set(info) == {"chat_id", "day", "questions", "web_searches", "llm_calls"}
+    assert info["chat_id"] == 1 and info["day"] == 2
+
+
+def test_usage_table_rejects_a_duplicate_chat_and_day(conn):
+    conn.execute("INSERT INTO usage (chat_id, day) VALUES (1, '2026-12-15')")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO usage (chat_id, day) VALUES (1, '2026-12-15')")
+
+
+def test_usage_counters_default_to_zero(conn):
+    conn.execute("INSERT INTO usage (chat_id, day) VALUES (1, '2026-12-15')")
+
+    assert usage_rows(conn) == {(1, "2026-12-15"): (0, 0, 0)}
+
+
+def test_add_usage_creates_a_row_on_first_use(conn):
+    db.add_usage(conn, 1, TODAY, questions=1, llm_calls=1)
+
+    assert usage_rows(conn) == {(1, "2026-12-15"): (1, 0, 1)}
+
+
+def test_add_usage_increments_an_existing_row(conn):
+    db.add_usage(conn, 1, TODAY, questions=1, llm_calls=1)
+    db.add_usage(conn, 1, TODAY, questions=2, web_searches=1, llm_calls=3)
+
+    assert usage_rows(conn) == {(1, "2026-12-15"): (3, 1, 4)}
+
+
+def test_add_usage_with_only_some_fields_leaves_the_others(conn):
+    db.add_usage(conn, 1, TODAY, questions=4, web_searches=2, llm_calls=5)
+    db.add_usage(conn, 1, TODAY, web_searches=1)
+
+    assert usage_rows(conn) == {(1, "2026-12-15"): (4, 3, 5)}
+
+
+def test_add_usage_keeps_chats_and_days_apart(conn):
+    db.add_usage(conn, 1, TODAY, questions=1)
+    db.add_usage(conn, 2, TODAY, questions=2)
+    db.add_usage(conn, 1, YESTERDAY, questions=3)
+
+    assert usage_rows(conn) == {
+        (1, "2026-12-15"): (1, 0, 0), (2, "2026-12-15"): (2, 0, 0), (1, "2026-12-14"): (3, 0, 0),
+    }
+
+
+def test_add_usage_does_not_commit(conn):
+    db.add_usage(conn, 1, TODAY, questions=1)
+    conn.rollback()
+
+    assert usage_rows(conn) == {}
+
+
+def test_get_usage_missing_row_is_zeros(conn):
+    assert db.get_usage(conn, 1, TODAY) == db.Usage(0, 0, 0)
+
+
+def test_get_usage_reads_the_chats_row_for_that_day_only(conn):
+    db.add_usage(conn, 1, TODAY, questions=2, web_searches=1, llm_calls=3)
+    db.add_usage(conn, 1, YESTERDAY, questions=9)
+    db.add_usage(conn, 2, TODAY, questions=7)
+
+    assert db.get_usage(conn, 1, TODAY) == db.Usage(questions=2, web_searches=1, llm_calls=3)
+
+
+def test_usage_totals_empty_day_is_zeros(conn):
+    db.add_usage(conn, 1, YESTERDAY, questions=5)
+
+    assert db.usage_totals(conn, TODAY) == db.UsageTotals(0, 0, 0, 0)
+
+
+def test_usage_totals_sums_every_chat_of_the_day(conn):
+    db.add_usage(conn, 1, TODAY, questions=2, web_searches=1, llm_calls=3)
+    db.add_usage(conn, 2, TODAY, questions=5, web_searches=0, llm_calls=5)
+    db.add_usage(conn, 3, YESTERDAY, questions=100, web_searches=100, llm_calls=100)
+
+    assert db.usage_totals(conn, TODAY) == db.UsageTotals(users=2, questions=7, web_searches=1, llm_calls=8)
+
+
+def test_usage_totals_users_counts_only_chats_that_asked(conn):
+    db.add_usage(conn, 1, TODAY, questions=1)
+    db.add_usage(conn, 2, TODAY, web_searches=1)  # a row without questions
+
+    assert db.usage_totals(conn, TODAY).users == 1
+
+
+# reserve_question
+
+
+def test_reserve_question_under_the_caps_counts_a_question_and_a_call(conn):
+    status, usage = db.reserve_question(conn, 1, TODAY, per_user=15, total=300)
+
+    assert status == "ok"
+    assert usage == db.Usage(questions=1, web_searches=0, llm_calls=1)
+    assert usage_rows(conn) == {(1, "2026-12-15"): (1, 0, 1)}
+
+
+def test_reserve_question_adds_to_the_existing_counters(conn):
+    db.add_usage(conn, 1, TODAY, questions=3, web_searches=2, llm_calls=5)
+    conn.commit()
+
+    assert db.reserve_question(conn, 1, TODAY, per_user=15, total=300) == ("ok", db.Usage(4, 2, 6))
+
+
+def test_reserve_question_one_below_the_user_cap_is_ok(conn):
+    db.add_usage(conn, 1, TODAY, questions=14, llm_calls=14)
+    conn.commit()
+
+    assert db.reserve_question(conn, 1, TODAY, per_user=15, total=300)[0] == "ok"
+
+
+def test_reserve_question_at_the_user_cap_writes_nothing(conn):
+    db.add_usage(conn, 1, TODAY, questions=15, llm_calls=16)
+    conn.commit()
+
+    status, usage = db.reserve_question(conn, 1, TODAY, per_user=15, total=300)
+
+    assert status == "user-cap"
+    assert usage == db.Usage(15, 0, 16)
+    assert usage_rows(conn) == {(1, "2026-12-15"): (15, 0, 16)}
+
+
+def test_reserve_question_at_the_user_cap_without_a_row_creates_none(conn):
+    status, usage = db.reserve_question(conn, 1, TODAY, per_user=0, total=300)
+
+    assert (status, usage) == ("user-cap", db.Usage())
+    assert usage_rows(conn) == {}
+
+
+def test_reserve_question_at_the_global_cap_writes_nothing(conn):
+    db.add_usage(conn, 2, TODAY, questions=10, llm_calls=10)
+    conn.commit()
+
+    status, usage = db.reserve_question(conn, 1, TODAY, per_user=15, total=10)
+
+    assert (status, usage) == ("global-cap", db.Usage())
+    assert usage_rows(conn) == {(2, "2026-12-15"): (10, 0, 10)}
+
+
+def test_reserve_question_global_cap_counts_only_that_day(conn):
+    db.add_usage(conn, 2, YESTERDAY, questions=10)
+    conn.commit()
+
+    assert db.reserve_question(conn, 1, TODAY, per_user=15, total=10)[0] == "ok"
+
+
+def test_reserve_question_user_cap_is_reported_before_the_global_cap(conn):
+    db.add_usage(conn, 1, TODAY, questions=5)
+    conn.commit()
+
+    assert db.reserve_question(conn, 1, TODAY, per_user=5, total=5)[0] == "user-cap"
+
+
+def test_reserve_question_without_caps_always_counts(conn):
+    db.add_usage(conn, 1, TODAY, questions=1000, llm_calls=1000)
+    conn.commit()
+
+    assert db.reserve_question(conn, 1, TODAY, per_user=None, total=None) == ("ok", db.Usage(1001, 0, 1001))
+
+
+def test_reserve_question_commits(conn, tmp_path):
+    db.reserve_question(conn, 1, TODAY, per_user=15, total=300)
+    other = db.connect(tmp_path / "test.sqlite")
+    try:
+        assert db.get_usage(other, 1, TODAY) == db.Usage(1, 0, 1)
+    finally:
+        other.close()
+    assert not conn.in_transaction
+
+
+def test_reserve_question_refusal_leaves_no_open_transaction(conn):
+    db.reserve_question(conn, 1, TODAY, per_user=0, total=None)
+
+    assert not conn.in_transaction
+
+
+def test_reserve_question_rolls_back_on_error(conn, monkeypatch):
+    def half_written(c, chat_id, day, **kwargs):
+        c.execute("INSERT INTO usage (chat_id, day, questions) VALUES (?, ?, 1)", (chat_id, day.isoformat()))
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "add_usage", half_written)
+
+    with pytest.raises(sqlite3.OperationalError):
+        db.reserve_question(conn, 1, TODAY, per_user=15, total=300)
+
+    assert not conn.in_transaction
+    assert usage_rows(conn) == {}
+
+
+def test_reserve_question_concurrent_threads_never_pass_the_cap(tmp_path):
+    """20 threads, one connection each, on a file DB: BEGIN IMMEDIATE serialises check + increment."""
+    path = tmp_path / "race.sqlite"
+    setup = db.connect(path)
+    db.init_db(setup)
+    setup.close()
+    barrier = threading.Barrier(20)
+    statuses = []
+    errors = []
+
+    def worker():
+        c = db.connect(path)
+        try:
+            barrier.wait(5)
+            statuses.append(db.reserve_question(c, 1, TODAY, per_user=15, total=None)[0])
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+
+    assert errors == []
+    assert statuses.count("ok") == 15
+    assert statuses.count("user-cap") == 5
+    check = db.connect(path)
+    try:
+        assert db.get_usage(check, 1, TODAY) == db.Usage(15, 0, 15)
+    finally:
+        check.close()
+
+
+def test_reserve_question_concurrent_chats_never_pass_the_global_cap(tmp_path):
+    path = tmp_path / "race.sqlite"
+    setup = db.connect(path)
+    db.init_db(setup)
+    setup.close()
+    barrier = threading.Barrier(20)
+    statuses = []
+
+    def worker(chat_id):
+        c = db.connect(path)
+        try:
+            barrier.wait(5)
+            statuses.append(db.reserve_question(c, chat_id, TODAY, per_user=15, total=12)[0])
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+
+    assert statuses.count("ok") == 12 and statuses.count("global-cap") == 8
+    check = db.connect(path)
+    try:
+        assert db.usage_totals(check, TODAY).questions == 12
+    finally:
+        check.close()
+
+
+# delete_user_data and usage
+
+
+def test_delete_user_data_keep_usage_from_keeps_that_day_and_later(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.add_usage(conn, 1, YESTERDAY, questions=1)
+    db.add_usage(conn, 1, TODAY, questions=2)
+    db.add_usage(conn, 1, date(2026, 12, 16), questions=3)
+
+    deleted = db.delete_user_data(conn, 1, keep_usage_from=TODAY)
+
+    assert deleted == db.DeletedData(users=1, story_messages=0, chat_turns=0, usage=1)
+    assert set(usage_rows(conn)) == {(1, "2026-12-15"), (1, "2026-12-16")}
+
+
+def test_delete_user_data_without_keep_deletes_every_usage_row(conn):
+    db.add_usage(conn, 1, YESTERDAY, questions=1)
+    db.add_usage(conn, 1, TODAY, questions=2)
+
+    assert db.delete_user_data(conn, 1).usage == 2
+    assert usage_rows(conn) == {}
+
+
+def test_delete_user_data_leaves_other_chats_usage_alone(conn):
+    db.add_usage(conn, 1, YESTERDAY, questions=1)
+    db.add_usage(conn, 2, YESTERDAY, questions=2)
+
+    db.delete_user_data(conn, 1, keep_usage_from=TODAY)
+
+    assert usage_rows(conn) == {(2, "2026-12-14"): (2, 0, 0)}
+
+
+# prune_usage
+
+
+def test_prune_usage_deletes_rows_before_the_cutoff_only(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    for day in (date(2026, 11, 14), date(2026, 11, 15), date(2026, 11, 16)):
+        db.add_usage(conn, 1, day, questions=1)
+
+    assert db.prune_usage(conn, date(2026, 11, 15)) == 1
+    assert set(usage_rows(conn)) == {(1, "2026-11-15"), (1, "2026-11-16")}
+
+
+def test_prune_usage_without_today_keeps_forgotten_chats_recent_rows(conn):
+    db.add_usage(conn, 9, YESTERDAY, questions=1)  # no user row
+
+    assert db.prune_usage(conn, date(2026, 11, 15)) == 0
+    assert set(usage_rows(conn)) == {(9, "2026-12-14")}
+
+
+def test_prune_usage_with_today_deletes_forgotten_chats_past_days(conn):
+    db.add_usage(conn, 9, YESTERDAY, questions=1)  # no user row: forgot yesterday
+    db.add_usage(conn, 9, TODAY, questions=1)  # forgot today: kept for today's cap
+
+    assert db.prune_usage(conn, date(2026, 11, 15), TODAY) == 1
+    assert set(usage_rows(conn)) == {(9, "2026-12-15")}
+
+
+def test_prune_usage_with_today_leaves_registered_chats_recent_rows(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.add_usage(conn, 1, date(2026, 12, 1), questions=1)
+    db.add_usage(conn, 1, YESTERDAY, questions=1)
+    db.add_usage(conn, 1, TODAY, questions=1)
+
+    assert db.prune_usage(conn, date(2026, 11, 15), TODAY) == 0
+    assert len(usage_rows(conn)) == 3
+
+
+def test_prune_usage_counts_both_deletes_once_each(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.add_usage(conn, 1, date(2026, 10, 1), questions=1)  # too old
+    db.add_usage(conn, 9, date(2026, 10, 1), questions=1)  # too old and forgotten
+    db.add_usage(conn, 9, YESTERDAY, questions=1)  # forgotten
+
+    assert db.prune_usage(conn, date(2026, 11, 15), TODAY) == 3
+    assert usage_rows(conn) == {}
+
+
+# user_stats
+
+PARIS_TZ = ZoneInfo("Europe/Paris")
+
+
+def test_user_stats_empty_table(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)
+
+    assert db.user_stats(conn, start, end) == db.UserStats(0, 0, 0, 0, 0)
+
+
+def test_user_stats_counts_active_paused_new_and_seen(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)  # 2026-12-14 23:00 UTC .. 2026-12-15 23:00 UTC
+    old = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+    db.upsert_user_seen(conn, 1, old)  # old, not seen today
+    db.upsert_user_seen(conn, 2, old)
+    db.upsert_user_seen(conn, 2, T0)  # old, seen today
+    db.upsert_user_seen(conn, 3, T0)  # new today
+    db.upsert_user_seen(conn, 4, T0)  # new today, then blocked and paused
+    db.set_user_active(conn, 4, False)
+    db.set_user_paused(conn, 4, True)
+    db.set_user_paused(conn, 1, True)
+
+    assert db.user_stats(conn, start, end) == db.UserStats(total=4, active=3, paused=2, new_today=2, seen_today=3)
+
+
+def test_user_stats_bounds_are_half_open(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)
+    db.upsert_user_seen(conn, 1, start)  # first instant of the day: in
+    db.upsert_user_seen(conn, 2, end)  # first instant of the next day: out
+    db.upsert_user_seen(conn, 3, start - timedelta(seconds=1))  # out
+
+    stats = db.user_stats(conn, start, end)
+
+    assert (stats.new_today, stats.seen_today) == (1, 1)
+
+
+# digest_deliveries
+
+
+def test_digest_deliveries_lists_the_days_digests_oldest_first_with_recipients(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)
+    late = new_digest(conn, topic="science", created_at=datetime(2026, 12, 15, 9, 0, tzinfo=UTC), model="m2")
+    early = new_digest(conn, topic="ai", created_at=MORNING, model="m1")
+    new_digest(conn, topic="ai", created_at=datetime(2026, 12, 14, 7, 0, tzinfo=UTC))  # yesterday
+    s1 = new_story(conn, early, rank=1)
+    s2 = new_story(conn, early, rank=2)
+    show(conn, 1, s1, message_id=1)
+    show(conn, 1, s2, message_id=2)  # same chat, second story: counted once
+    show(conn, 2, s1, message_id=3)
+
+    result = db.digest_deliveries(conn, start, end)
+
+    assert result == [
+        db.DigestDelivery(digest_id=early, topic="ai", model="m1", created_at=MORNING, recipients=2),
+        db.DigestDelivery(digest_id=late, topic="science", model="m2",
+                          created_at=datetime(2026, 12, 15, 9, 0, tzinfo=UTC), recipients=0),
+    ]
+
+
+def test_digest_deliveries_counts_only_its_own_stories(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)
+    a = new_digest(conn, topic="ai", created_at=MORNING)
+    b = new_digest(conn, topic="science", created_at=MORNING)
+    show(conn, 1, new_story(conn, a), message_id=1)
+    show(conn, 2, new_story(conn, b), message_id=2)
+    show(conn, 3, new_story(conn, b, rank=2), message_id=3)
+
+    assert [d.recipients for d in db.digest_deliveries(conn, start, end)] == [1, 2]
+
+
+def test_digest_deliveries_created_at_is_aware(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)
+    new_digest(conn, created_at=MORNING)
+
+    (delivery,) = db.digest_deliveries(conn, start, end)
+
+    assert delivery.created_at.tzinfo is not None
+
+
+def test_digest_deliveries_none_in_range(conn):
+    start, end = db.local_day_bounds(TODAY, PARIS_TZ)
+    new_digest(conn, created_at=end)
+
+    assert db.digest_deliveries(conn, start, end) == []
+
+
+# article_stats
+
+
+def test_article_stats_empty(conn):
+    assert db.article_stats(conn, MORNING) == db.ArticleStats(total=0, fetched_since=0, per_topic={},
+                                                              last_fetched_at=None)
+
+
+def test_article_stats_counts_topics_recent_and_last_fetch(conn):
+    since = datetime(2026, 12, 14, 23, 0, tzinfo=UTC)
+    insert(conn, url="https://a/1", content_hash="1", topic="ai", fetched_at=since - timedelta(hours=1))
+    insert(conn, url="https://a/2", content_hash="2", topic="ai", fetched_at=since)
+    insert(conn, url="https://a/3", content_hash="3", topic="science", fetched_at=MORNING)
+
+    stats = db.article_stats(conn, since)
+
+    assert stats.total == 3
+    assert stats.per_topic == {"ai": 2, "science": 1}
+    assert stats.fetched_since == 2
+    assert stats.last_fetched_at == MORNING

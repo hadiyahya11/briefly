@@ -12,8 +12,8 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | 3 | Digest (Gemini) | Done 2026-12-09 |
 | 4 | Telegram bot | Done 2026-12-14 |
 | 5 | Smarter answers and capacity | Done 2026-12-15 |
-| 6 | Multi-user product | Not started (on the user's go) |
-| 7 | Deploy and showcase | Not started (on the user's go) |
+| 6 | Multi-user product | Steps 1–3 done 2026-12-21 (users, delivery, privacy, caps, /stats); topic catalog + wrap-up deferred until after the deploy |
+| 7 | Deploy and showcase | In progress 2026-12-21 (fast-tracked for an interview) |
 
 ## Done so far
 

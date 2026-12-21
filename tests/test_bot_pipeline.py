@@ -577,11 +577,13 @@ def test_touch_user_existing_user_passes_over_the_cap(db_path):
     assert user(db_path, 2).last_seen_at == later
 
 
-def test_touch_user_inactive_users_count_against_the_cap(db_path):
+def test_touch_user_inactive_users_do_not_count_against_the_cap(db_path):
+    """M6 step 3: a user who blocked the bot frees their slot."""
     pipeline.touch_user(db_path, 1, NOW)
     pipeline.deactivate_user(db_path, 1)
 
-    assert pipeline.touch_user(db_path, 2, NOW, max_users=1).status == "full"
+    assert pipeline.touch_user(db_path, 2, NOW, max_users=1) == pipeline.TouchResult("created", 1)
+    assert pipeline.touch_user(db_path, 3, NOW, max_users=1).status == "full"
 
 
 def test_touch_user_reactivates_an_inactive_user(db_path):
@@ -964,3 +966,170 @@ def test_touch_user_delivered_on_not_written_when_full(db_path):
 
     assert result.status == "full"
     assert user(db_path, 2) is None
+
+
+# --- fair use and admin stats (M6 step 3) ---------------------------------------------
+
+from datetime import datetime, timezone  # noqa: E402
+
+
+TODAY = date(2026, 12, 14)  # NOW's day in Paris
+
+
+def usage_of(setup_conn, chat_id, day=TODAY):
+    return db.get_usage(setup_conn, chat_id, day)
+
+
+def test_read_usage_returns_the_chats_counters_and_the_days_totals(db_path, setup_conn):
+    with setup_conn:
+        db.add_usage(setup_conn, 1, TODAY, questions=2, web_searches=1, llm_calls=3)
+        db.add_usage(setup_conn, 2, TODAY, questions=4, llm_calls=4)
+
+    mine, everyone = pipeline.read_usage(db_path, 1, TODAY)
+
+    assert mine == db.Usage(2, 1, 3)
+    assert everyone == db.UsageTotals(users=2, questions=6, web_searches=1, llm_calls=7)
+
+
+def test_read_usage_unknown_chat_and_empty_day_are_zeros(db_path):
+    assert pipeline.read_usage(db_path, 1, TODAY) == (db.Usage(), db.UsageTotals())
+
+
+def test_add_usage_commits_and_returns_the_updated_counters(db_path, setup_conn):
+    pipeline.add_usage(db_path, 1, TODAY, questions=1, llm_calls=1)
+
+    result = pipeline.add_usage(db_path, 1, TODAY, web_searches=1, llm_calls=1)
+
+    assert result == db.Usage(questions=1, web_searches=1, llm_calls=2)
+    assert usage_of(setup_conn, 1) == result
+
+
+def test_reserve_question_counts_and_commits(db_path, setup_conn):
+    assert pipeline.reserve_question(db_path, 1, TODAY, per_user=15, total=300) == ("ok", db.Usage(1, 0, 1))
+    assert usage_of(setup_conn, 1) == db.Usage(1, 0, 1)
+
+
+def test_reserve_question_passes_the_caps_through(db_path):
+    pipeline.add_usage(db_path, 1, TODAY, questions=2)
+
+    assert pipeline.reserve_question(db_path, 1, TODAY, per_user=2, total=None)[0] == "user-cap"
+    assert pipeline.reserve_question(db_path, 3, TODAY, per_user=None, total=2)[0] == "global-cap"
+    assert pipeline.reserve_question(db_path, 1, TODAY, per_user=None, total=None)[0] == "ok"
+
+
+def test_prune_usage_uses_the_retention_days_and_today(db_path, setup_conn):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.add_usage(db_path, 1, TODAY - timedelta(days=31), questions=1)  # too old
+    pipeline.add_usage(db_path, 1, TODAY - timedelta(days=30), questions=1)  # exactly at the cutoff: kept
+    pipeline.add_usage(db_path, 9, TODAY - timedelta(days=1), questions=1)  # forgotten chat, past day
+    pipeline.add_usage(db_path, 9, TODAY, questions=1)  # forgotten chat, today: kept
+
+    assert pipeline.prune_usage(db_path, TODAY, 30) == 2
+
+    rows = {(r["chat_id"], r["day"]) for r in setup_conn.execute("SELECT chat_id, day FROM usage")}
+    assert rows == {(1, (TODAY - timedelta(days=30)).isoformat()), (9, TODAY.isoformat())}
+
+
+def test_forget_user_with_today_keeps_todays_usage(db_path, setup_conn):
+    pipeline.touch_user(db_path, 42, NOW)
+    pipeline.add_usage(db_path, 42, TODAY - timedelta(days=1), questions=3)
+    pipeline.add_usage(db_path, 42, TODAY, questions=5)
+
+    deleted = pipeline.forget_user(db_path, 42, TODAY)
+
+    assert deleted.users == 1 and deleted.usage == 1
+    assert usage_of(setup_conn, 42) == db.Usage(questions=5)
+    assert usage_of(setup_conn, 42, TODAY - timedelta(days=1)) == db.Usage()
+
+
+def test_forget_user_without_today_deletes_all_usage(db_path, setup_conn):
+    pipeline.add_usage(db_path, 42, TODAY, questions=5)
+
+    assert pipeline.forget_user(db_path, 42).usage == 1
+    assert usage_of(setup_conn, 42) == db.Usage()
+
+
+def test_answer_story_question_passes_allow_web_through(db_path, setup_conn, monkeypatch):
+    sent = mapped_story(db_path, setup_conn)
+    seen = {}
+
+    def fake_answer(conn, qdrant, llm, **kwargs):
+        seen.update(kwargs)
+        return "reply"
+
+    monkeypatch.setattr(pipeline, "answer_question", fake_answer)
+
+    assert pipeline.answer_story_question(db_path, None, FakeLLM(), sent, "Why?", NOW, allow_web=False) == "reply"
+    assert seen["allow_web"] is False
+
+
+def test_answer_story_question_allows_web_by_default(db_path, setup_conn, monkeypatch):
+    sent = mapped_story(db_path, setup_conn)
+    seen = {}
+    monkeypatch.setattr(pipeline, "answer_question", lambda conn, q, llm, **kw: seen.update(kw))
+
+    pipeline.answer_story_question(db_path, None, FakeLLM(), sent, "Why?", NOW)
+
+    assert seen["allow_web"] is True
+
+
+# touch_user: only active users count for the cap
+
+
+def test_touch_user_returning_inactive_user_passes_when_full(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.deactivate_user(db_path, 1)
+    pipeline.touch_user(db_path, 2, NOW, max_users=1)  # took the freed slot
+
+    result = pipeline.touch_user(db_path, 1, NOW, max_users=1)
+
+    assert result == pipeline.TouchResult("seen", 2)
+    assert user(db_path, 1).active is True
+
+
+def test_touch_user_result_counts_active_users_only(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.touch_user(db_path, 2, NOW)
+    pipeline.deactivate_user(db_path, 1)
+
+    assert pipeline.touch_user(db_path, 3, NOW, max_users=5) == pipeline.TouchResult("created", 2)
+
+
+def test_touch_user_full_result_reports_active_users(db_path):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.touch_user(db_path, 2, NOW)
+    pipeline.deactivate_user(db_path, 1)
+
+    assert pipeline.touch_user(db_path, 3, NOW, max_users=1) == pipeline.TouchResult("full", 1)
+
+
+# collect_stats
+
+
+def test_collect_stats_gathers_the_days_numbers(db_path, setup_conn):
+    pipeline.touch_user(db_path, 1, NOW)
+    pipeline.touch_user(db_path, 2, NOW - timedelta(days=10))
+    seed_digest(setup_conn, created_at=NOW)
+    seed_digest(setup_conn, topic="science", created_at=NOW - timedelta(days=1))  # yesterday: not listed
+    story_id = pipeline.find_today_digest(db_path, "ai", NOW, PARIS).stories[0].id
+    pipeline.record_story_messages(db_path, [(1, 10, story_id), (2, 11, story_id)], NOW)
+    pipeline.add_usage(db_path, 1, TODAY, questions=3, web_searches=1, llm_calls=4)
+    pipeline.add_usage(db_path, 1, TODAY - timedelta(days=1), questions=9)
+
+    stats = pipeline.collect_stats(db_path, TODAY, PARIS)
+
+    assert stats.day == TODAY
+    assert stats.users == db.UserStats(total=2, active=2, paused=0, new_today=1, seen_today=1)
+    assert stats.usage == db.UsageTotals(users=1, questions=3, web_searches=1, llm_calls=4)
+    assert [(d.topic, d.recipients) for d in stats.digests] == [("ai", 2)]
+    assert isinstance(stats.digests, tuple)
+    assert stats.articles.total == 4
+    assert stats.articles.per_topic == {"ai": 2, "science": 2}
+
+
+def test_collect_stats_uses_the_local_day_bounds(db_path, setup_conn):
+    """23:30 UTC on Dec 13 is 00:30 on Dec 14 in Paris: that digest belongs to the 14th."""
+    seed_digest(setup_conn, created_at=datetime(2026, 12, 13, 23, 30, tzinfo=timezone.utc))
+
+    assert len(pipeline.collect_stats(db_path, TODAY, PARIS).digests) == 1
+    assert pipeline.collect_stats(db_path, TODAY - timedelta(days=1), PARIS).digests == ()

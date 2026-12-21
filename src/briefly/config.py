@@ -140,10 +140,16 @@ CHAT_BACKGROUND_MIN_SIMILARITY = 0.70
 # that day, while Flash-Lite has a much larger daily quota (a third-party
 # figure says ~500 RPD; check AI Studio for this key's real limits). The
 # digest makes ~3 calls a day and benefits from Flash's better summaries, so
-# it keeps GEMINI_MODEL; chat makes many small calls, so it runs on Flash-Lite
-# and only falls back to Flash last. All three were listed for this key.
+# it keeps GEMINI_MODEL; chat makes many small calls, so it runs on Flash-Lite.
+# M6: chat never falls back to GEMINI_MODEL: with strangers chatting, a
+# Flash-Lite outage would otherwise move chat onto the digest's model and
+# burn its small per-model quota, and the digest is the product. Only
+# Flash-Lite models here. Checked live on 2026-12-15: gemini-2.5-flash-lite is
+# 404 for new keys, and gemini-flash-lite-latest / gemini-3.1-flash-lite-preview
+# resolve to the two models below (same quota), so they add nothing. Checked
+# at import time below.
 CHAT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-CHAT_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash")
+CHAT_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite",)
 CHAT_LLM_MAX_RETRIES = 1
 CHAT_LLM_TIMEOUT_SECONDS = 20  # leaves room in the 60 s budget for a fallback if the primary hangs
 CHAT_LLM_MAX_TOTAL_SECONDS = 60
@@ -185,7 +191,10 @@ DIGEST_PROGRESS_NOTE_SECONDS = 20
 # admins (the M4 behaviour). Validated by the bot's CLI, so a typo fails at start.
 ACCESS_MODES = ("open", "allowlist")
 ACCESS_MODE = os.getenv("ACCESS_MODE", "open").strip().lower() or "open"
-MAX_USERS = 100  # registered users (all of them, active or not) before new chats get BOT_FULL
+# Active registered users before new chats get BOT_FULL. Inactive users (they
+# blocked the bot) don't count, so their slots free up; one who comes back is
+# reactivated even when the bot is full (the slot was theirs).
+MAX_USERS = 100
 # Topics a user gets until they pick their own (users.topics is NULL).
 # None = every topic in sources.yaml (config can't read the catalog: sources.py imports config).
 DEFAULT_TOPICS: tuple[str, ...] | None = None
@@ -200,6 +209,27 @@ CHAT_TURN_RETENTION_DAYS = 30
 # were used, never message text), stated by /privacy. Not enforced here: the
 # deployment's log rotation (M7, Docker logging options) must keep to it.
 LOG_RETENTION_DAYS = 14
+# Fair use (M6): the bot runs on free tiers shared by every user (Gemini
+# Flash-Lite for chat, ~500 requests a day reported; Tavily, 1,000 searches a
+# month), so strangers must not be able to use them up. Counted per *server*
+# day (DIGEST_TIMEZONE, midnight Paris), the same day as the web DailyCap and
+# the digests: one day for everyone, and changing /timezone can't reset it.
+# Stored in SQLite (table usage), so a restart doesn't reset the counts.
+# Admins are counted too (for /stats) but never limited.
+# A question is counted when its answer starts (stage-1 LLM call), not when
+# it's queued: refused or queue-full questions cost nothing. Questions already
+# queued when a cap is reached still go through (at most CHAT_MAX_QUEUED_PER_CHAT).
+CHAT_QUESTIONS_PER_USER_PER_DAY = 15
+# Per user, within the global WEB_SEARCH_MAX_PER_DAY: past it, an answer that
+# would search gets the "web search not available" treatment (status "capped").
+WEB_SEARCHES_PER_USER_PER_DAY = 3
+# Global, all chats together. Counts questions, not LLM calls: each question
+# is one call, plus a second one only after a web search, and those are at
+# most WEB_SEARCH_MAX_PER_DAY (30). So 300 questions mean at most ~330 logical
+# calls, leaving headroom in Flash-Lite's ~500 for retries and fallbacks.
+CHAT_QUESTIONS_TOTAL_PER_DAY = 300
+# Usage rows (per chat and day) are deleted after this many days, with the chat history.
+USAGE_RETENTION_DAYS = 30
 # Shown by /timezone as examples (any IANA name is accepted).
 TIMEZONE_EXAMPLES = ("Europe/Paris", "Europe/London", "America/New_York", "Asia/Tokyo")
 
@@ -218,6 +248,23 @@ EVAL_LEAD_CHARS = 600  # article text per side of a pair in the labelling prompt
 EVAL_REVIEW_LEAD_CHARS = 300  # article text shown per side in the interactive review
 EVAL_REVIEW_PAIRS = 20  # pairs the user labels by hand (in total, across sessions)
 EVAL_THRESHOLDS = (0.10, 0.35, 0.01)  # sweep: start, stop (inclusive), step
+
+
+
+def check_chat_models(digest_model: str, chat_models: tuple[str, ...]) -> None:
+    """Raise if the digest's model is one of the chat's models (they must not share a per-model quota).
+
+    Raises:
+        ValueError: ``digest_model`` is in ``chat_models``.
+    """
+    if digest_model in chat_models:
+        raise ValueError(
+            f"config: GEMINI_MODEL ({digest_model}) must not be a chat model "
+            f"(CHAT_GEMINI_MODEL / CHAT_GEMINI_FALLBACK_MODELS): chat would use up the digest's quota"
+        )
+
+
+check_chat_models(GEMINI_MODEL, (CHAT_GEMINI_MODEL, *CHAT_GEMINI_FALLBACK_MODELS))
 
 # secrets
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")

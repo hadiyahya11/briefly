@@ -133,6 +133,22 @@ CREATE TABLE IF NOT EXISTS users (
     paused          INTEGER NOT NULL DEFAULT 0,
     last_digest_on  TEXT                     -- "YYYY-MM-DD", the user's local date
 );
+
+-- Milestone 6: fair-use counters, one row per chat and server day
+-- (DIGEST_TIMEZONE), incremented with an UPSERT. questions: answers started;
+-- web_searches: searches that actually ran for this chat; llm_calls: chat LLM
+-- calls (1 per question, 2 with a web search; retries inside a call don't
+-- count). Not linked to users by a foreign key: an admin's questions count
+-- even before sync_admins, and /forget deletes the rows explicitly.
+CREATE TABLE IF NOT EXISTS usage (
+    chat_id       INTEGER NOT NULL,
+    day           TEXT    NOT NULL,          -- "YYYY-MM-DD", the server's day
+    questions     INTEGER NOT NULL DEFAULT 0,
+    web_searches  INTEGER NOT NULL DEFAULT 0,
+    llm_calls     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_day ON usage (day);
 """
 
 
@@ -940,24 +956,37 @@ def chats_with_stories(conn: sqlite3.Connection, story_ids: Iterable[int]) -> se
 
 @dataclass(frozen=True)
 class DeletedData:
-    """Rows removed by ``delete_user_data``, per table."""
+    """Rows removed by ``delete_user_data``, per table (``usage``: daily counter rows)."""
 
     users: int
     story_messages: int
     chat_turns: int
+    usage: int = 0
 
 
-def delete_user_data(conn: sqlite3.Connection, chat_id: int) -> DeletedData:
-    """Delete every row about ``chat_id``: the user (settings, delivery record), story messages, chat turns. Doesn't commit.
+def delete_user_data(conn: sqlite3.Connection, chat_id: int, *, keep_usage_from: date | None = None) -> DeletedData:
+    """Delete every row about ``chat_id``: the user (settings, delivery record), story messages, chat turns, usage. Doesn't commit.
 
     Call it in one ``with conn:`` so the data goes all at once. Digests and
     articles aren't personal (shared by every user) and stay.
+
+    ``keep_usage_from``: usage rows of this day and later are kept (the bot
+    passes today's server day), so ``/forget`` then ``/start`` can't reset
+    the daily caps. They're deleted by the daily prune once the day is over
+    (``prune_usage``). None deletes every usage row.
     """
     params = (chat_id,)
+    if keep_usage_from is None:
+        usage = conn.execute("DELETE FROM usage WHERE chat_id = ?", params).rowcount
+    else:
+        usage = conn.execute(
+            "DELETE FROM usage WHERE chat_id = ? AND day < ?", (chat_id, keep_usage_from.isoformat())
+        ).rowcount
     return DeletedData(
         users=conn.execute("DELETE FROM users WHERE chat_id = ?", params).rowcount,
         story_messages=conn.execute("DELETE FROM story_messages WHERE chat_id = ?", params).rowcount,
         chat_turns=conn.execute("DELETE FROM chat_turns WHERE chat_id = ?", params).rowcount,
+        usage=usage,
     )
 
 
@@ -974,3 +1003,226 @@ def prune_chat_history(conn: sqlite3.Connection, before: datetime) -> tuple[int,
     turns = conn.execute("DELETE FROM chat_turns WHERE created_at < ?", (cutoff,)).rowcount
     messages = conn.execute("DELETE FROM story_messages WHERE sent_at < ?", (cutoff,)).rowcount
     return turns, messages
+
+
+# --- fair-use counters and admin stats (Milestone 6) ------------------------
+
+
+@dataclass(frozen=True)
+class Usage:
+    """One chat's counters for one day (all zero when it has no row yet)."""
+
+    questions: int = 0
+    web_searches: int = 0
+    llm_calls: int = 0
+
+
+@dataclass(frozen=True)
+class UsageTotals:
+    """Every chat's counters for one day added up; ``users`` = chats that asked at least one question."""
+
+    users: int = 0
+    questions: int = 0
+    web_searches: int = 0
+    llm_calls: int = 0
+
+
+def add_usage(
+    conn: sqlite3.Connection, chat_id: int, day: date, *, questions: int = 0, web_searches: int = 0, llm_calls: int = 0
+) -> None:
+    """Add to ``chat_id``'s counters for ``day`` (the row is created on first use). Doesn't commit.
+
+    One ``INSERT ... ON CONFLICT DO UPDATE`` (SQLite >= 3.24): the increment
+    happens inside the statement, so two writers can't lose an update the
+    way a read-then-write would.
+    """
+    conn.execute(
+        """
+        INSERT INTO usage (chat_id, day, questions, web_searches, llm_calls) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (chat_id, day) DO UPDATE SET
+            questions = questions + excluded.questions,
+            web_searches = web_searches + excluded.web_searches,
+            llm_calls = llm_calls + excluded.llm_calls
+        """,
+        (chat_id, day.isoformat(), questions, web_searches, llm_calls),
+    )
+
+
+def get_usage(conn: sqlite3.Connection, chat_id: int, day: date) -> Usage:
+    """``chat_id``'s counters for ``day`` (zeros if it has none)."""
+    row = conn.execute(
+        "SELECT questions, web_searches, llm_calls FROM usage WHERE chat_id = ? AND day = ?",
+        (chat_id, day.isoformat()),
+    ).fetchone()
+    if row is None:
+        return Usage()
+    return Usage(questions=row["questions"], web_searches=row["web_searches"], llm_calls=row["llm_calls"])
+
+
+def usage_totals(conn: sqlite3.Connection, day: date) -> UsageTotals:
+    """Every chat's counters for ``day`` added up (the global cap and ``/stats``)."""
+    row = conn.execute(
+        """
+        SELECT COUNT(CASE WHEN questions > 0 THEN 1 END) AS users,
+               COALESCE(SUM(questions), 0) AS questions,
+               COALESCE(SUM(web_searches), 0) AS web_searches,
+               COALESCE(SUM(llm_calls), 0) AS llm_calls
+        FROM usage WHERE day = ?
+        """,
+        (day.isoformat(),),
+    ).fetchone()
+    return UsageTotals(
+        users=row["users"], questions=row["questions"], web_searches=row["web_searches"], llm_calls=row["llm_calls"]
+    )
+
+
+def prune_usage(conn: sqlite3.Connection, before: date, today: date | None = None) -> int:
+    """Delete usage rows of days before ``before`` (retention); return how many. Doesn't commit.
+
+    With ``today``: also the rows of past days of chats that no longer have a
+    user row (they ``/forget``-ed: their current day's row was kept only so
+    the daily cap still applied, see ``delete_user_data``).
+    ISO dates sort as text, so the comparisons are string comparisons.
+    """
+    deleted = conn.execute("DELETE FROM usage WHERE day < ?", (before.isoformat(),)).rowcount
+    if today is not None:
+        deleted += conn.execute(
+            "DELETE FROM usage WHERE day < ? AND chat_id NOT IN (SELECT chat_id FROM users)",
+            (today.isoformat(),),
+        ).rowcount
+    return deleted
+
+
+QuestionStatus = Literal["ok", "user-cap", "global-cap"]
+
+
+def reserve_question(
+    conn: sqlite3.Connection, chat_id: int, day: date, *, per_user: int | None, total: int | None
+) -> tuple[QuestionStatus, Usage]:
+    """Count one question (and its first LLM call) for ``chat_id`` if under both caps; return ``(status, usage)``. **Commits.**
+
+    Check and increment happen in one ``BEGIN IMMEDIATE`` transaction: it
+    takes SQLite's write lock before the reads, so two threads (or
+    processes) can't both read "14" and both count a 15th question. Nothing
+    is written when a cap is reached. ``per_user`` / ``total`` None = no
+    such cap (admins). ``usage`` is the chat's counters after the call.
+    Must be called outside any open transaction on ``conn``.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        mine = get_usage(conn, chat_id, day)
+        status: QuestionStatus = "ok"
+        if per_user is not None and mine.questions >= per_user:
+            status = "user-cap"
+        elif total is not None and usage_totals(conn, day).questions >= total:
+            status = "global-cap"
+        else:
+            add_usage(conn, chat_id, day, questions=1, llm_calls=1)
+            mine = get_usage(conn, chat_id, day)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return status, mine
+
+
+@dataclass(frozen=True)
+class UserStats:
+    """User counts for ``/stats``: ``new_today`` / ``seen_today`` are within the given day's bounds."""
+
+    total: int
+    active: int
+    paused: int
+    new_today: int
+    seen_today: int
+
+
+def user_stats(conn: sqlite3.Connection, start: datetime, end: datetime) -> UserStats:
+    """Counts of users: all, active, paused (active or not), created and seen within ``[start, end)``.
+
+    One query; ``last_seen_at`` is refreshed at most every
+    ``USER_SEEN_UPDATE_MINUTES``, which is precise enough for "seen today".
+    """
+    lo, hi = to_utc_iso(start), to_utc_iso(end)
+    row = conn.execute(
+        """
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(active), 0) AS active,
+               COALESCE(SUM(paused), 0) AS paused,
+               COUNT(CASE WHEN created_at >= ? AND created_at < ? THEN 1 END) AS new_today,
+               COUNT(CASE WHEN last_seen_at >= ? AND last_seen_at < ? THEN 1 END) AS seen_today
+        FROM users
+        """,
+        (lo, hi, lo, hi),
+    ).fetchone()
+    return UserStats(
+        total=row["total"], active=row["active"], paused=row["paused"],
+        new_today=row["new_today"], seen_today=row["seen_today"],
+    )
+
+
+@dataclass(frozen=True)
+class DigestDelivery:
+    """A digest built in a given period and how many distinct chats have one of its story messages."""
+
+    digest_id: int
+    topic: str
+    model: str
+    created_at: datetime
+    recipients: int
+
+
+def digest_deliveries(conn: sqlite3.Connection, start: datetime, end: datetime) -> list[DigestDelivery]:
+    """The digests created within ``[start, end)``, oldest first, each with its number of recipient chats.
+
+    A recipient is a chat with a ``story_messages`` row for one of the
+    digest's stories (chat answers are recorded there too, but a chat can
+    only discuss a story it was sent). A digest with no stories has no
+    story messages, so it shows 0 recipients.
+    """
+    rows = conn.execute(
+        """
+        SELECT d.id, d.topic, d.model, d.created_at,
+               (SELECT COUNT(DISTINCT sm.chat_id)
+                FROM story_messages AS sm JOIN digest_stories AS ds ON ds.id = sm.story_id
+                WHERE ds.digest_id = d.id) AS recipients
+        FROM digests AS d
+        WHERE d.created_at >= ? AND d.created_at < ?
+        ORDER BY d.created_at, d.id
+        """,
+        (to_utc_iso(start), to_utc_iso(end)),
+    ).fetchall()
+    return [
+        DigestDelivery(
+            digest_id=row["id"], topic=row["topic"], model=row["model"],
+            created_at=datetime.fromisoformat(row["created_at"]), recipients=row["recipients"],
+        )
+        for row in rows
+    ]
+
+
+@dataclass(frozen=True)
+class ArticleStats:
+    """Article counts for ``/stats``: total, fetched since a time, per topic, and the latest ``fetched_at``."""
+
+    total: int
+    fetched_since: int
+    per_topic: dict[str, int]
+    last_fetched_at: datetime | None
+
+
+def article_stats(conn: sqlite3.Connection, since: datetime) -> ArticleStats:
+    """How many articles are stored (per topic), how many were fetched since ``since``, and the latest fetch.
+
+    ``MAX(fetched_at)`` stands in for "last ingest": an ingest run that found
+    nothing new leaves no trace in SQLite (the bot logs it).
+    """
+    per_topic = count_articles(conn)
+    row = conn.execute(
+        "SELECT MAX(fetched_at) AS last, COUNT(CASE WHEN fetched_at >= ? THEN 1 END) AS recent FROM articles",
+        (to_utc_iso(since),),
+    ).fetchone()
+    last = datetime.fromisoformat(row["last"]) if row["last"] else None
+    return ArticleStats(
+        total=sum(per_topic.values()), fetched_since=row["recent"], per_topic=per_topic, last_fetched_at=last,
+    )

@@ -240,10 +240,12 @@ def answer_story_question(
     *,
     web_search: WebSearch | None = None,
     web_cap: DailyCap | None = None,
+    allow_web: bool = True,
 ) -> ChatReply:
     """``chat.answer_question`` on a connection of this thread (reads only; nothing is saved).
 
-    ``web_search`` / ``web_cap`` are passed through (None = no web search / no cap).
+    ``web_search`` / ``web_cap`` are passed through (None = no web search / no
+    cap), and ``allow_web`` (False: this chat's daily web searches are used up).
 
     Raises:
         LLMError: the call failed (the handler tells the user to try again).
@@ -251,7 +253,7 @@ def answer_story_question(
     with open_db(db_path) as conn:
         return answer_question(
             conn, qdrant, llm, chat_id=sent.chat_id, story=sent, question=question, now=now,
-            web_search=web_search, web_cap=web_cap,
+            web_search=web_search, web_cap=web_cap, allow_web=allow_web,
         )
 
 
@@ -311,9 +313,12 @@ def touch_user(
     """Register ``chat_id`` or refresh its ``last_seen_at``, in one short transaction. **Commits.**
 
     ``max_users``: a *new* chat is refused (``full``, nothing written) once
-    that many users exist; None = no cap (admins, allowlist mode). An existing
-    user always passes, even over the cap (e.g. the cap was lowered), and is
-    reactivated (see ``db.upsert_user_seen``).
+    that many **active** users exist; None = no cap (admins, allowlist mode).
+    Users who blocked the bot (inactive) don't count, so their slots free up.
+    An existing user always passes, even over the cap (e.g. the cap was
+    lowered, or an inactive user comes back while the bot is full: the slot
+    was theirs), and is reactivated (see ``db.upsert_user_seen``).
+    ``users`` in the result is the number of active users.
 
     ``delivered_on``: stored as a *new* user's ``last_digest_on`` (the gate
     passes today's date when the default delivery time has already passed,
@@ -326,13 +331,13 @@ def touch_user(
     with open_db(db_path) as conn:
         with conn:
             if max_users is not None and db.get_user(conn, chat_id) is None:
-                users = db.count_users(conn)
+                users = db.count_users(conn, active_only=True)
                 if users >= max_users:
                     return TouchResult("full", users)
             created = db.upsert_user_seen(conn, chat_id, now, is_admin=is_admin)
             if created and delivered_on is not None:
                 db.set_last_digest_on(conn, [(chat_id, delivered_on)])
-            users = db.count_users(conn)
+            users = db.count_users(conn, active_only=True)
     return TouchResult("created" if created else "seen", users)
 
 
@@ -483,11 +488,15 @@ def mark_delivered(db_path: Path, deliveries: Sequence[tuple[int, date]]) -> Non
             db.set_last_digest_on(conn, deliveries)
 
 
-def forget_user(db_path: Path, chat_id: int) -> db.DeletedData:
-    """Delete everything stored about ``chat_id`` (user row, story messages, chat turns) at once. **Commits.**"""
+def forget_user(db_path: Path, chat_id: int, today: date | None = None) -> db.DeletedData:
+    """Delete everything stored about ``chat_id`` (user row, story messages, chat turns, usage) at once. **Commits.**
+
+    ``today`` (the server day): that day's usage row is kept, so the daily
+    caps still apply after ``/forget`` (see ``db.delete_user_data``).
+    """
     with open_db(db_path) as conn:
         with conn:
-            return db.delete_user_data(conn, chat_id)
+            return db.delete_user_data(conn, chat_id, keep_usage_from=today)
 
 
 def prune_chat_history(db_path: Path, now: datetime, days: int) -> tuple[int, int]:
@@ -495,3 +504,65 @@ def prune_chat_history(db_path: Path, now: datetime, days: int) -> tuple[int, in
     with open_db(db_path) as conn:
         with conn:
             return db.prune_chat_history(conn, now - timedelta(days=days))
+
+
+# --- fair use and admin stats (M6) ------------------------------------------
+
+
+def read_usage(db_path: Path, chat_id: int, day: date) -> tuple[db.Usage, db.UsageTotals]:
+    """``chat_id``'s counters and everyone's totals for ``day``, on one connection (the caps check)."""
+    with open_db(db_path) as conn:
+        return db.get_usage(conn, chat_id, day), db.usage_totals(conn, day)
+
+
+def add_usage(
+    db_path: Path, chat_id: int, day: date, *, questions: int = 0, web_searches: int = 0, llm_calls: int = 0
+) -> db.Usage:
+    """Add to ``chat_id``'s counters for ``day``; return them after the update. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            db.add_usage(conn, chat_id, day, questions=questions, web_searches=web_searches, llm_calls=llm_calls)
+        return db.get_usage(conn, chat_id, day)
+
+
+def prune_usage(db_path: Path, today: date, days: int) -> int:
+    """Delete usage rows older than ``days`` days, and past days' rows of deleted chats; return how many. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            return db.prune_usage(conn, today - timedelta(days=days), today)
+
+
+def reserve_question(
+    db_path: Path, chat_id: int, day: date, *, per_user: int | None, total: int | None
+) -> tuple[str, db.Usage]:
+    """``db.reserve_question`` on a connection of this thread: count the question only if under the caps. **Commits.**"""
+    with open_db(db_path) as conn:
+        return db.reserve_question(conn, chat_id, day, per_user=per_user, total=total)
+
+
+@dataclass(frozen=True)
+class Stats:
+    """What ``/stats`` shows from SQLite for the server ``day`` (the in-memory parts come from ``BotState``)."""
+
+    day: date
+    users: db.UserStats
+    usage: db.UsageTotals
+    digests: tuple[db.DigestDelivery, ...]
+    articles: db.ArticleStats
+
+
+def collect_stats(db_path: Path, day: date, tz: tzinfo) -> Stats:
+    """The ``/stats`` numbers for the local ``day`` in ``tz``: a handful of aggregate queries on one connection.
+
+    Cheap on purpose (an admin may send it often): every query is a single
+    ``COUNT``/``SUM`` over small tables, or the day's few digests.
+    """
+    start, end = db.local_day_bounds(day, tz)
+    with open_db(db_path) as conn:
+        return Stats(
+            day=day,
+            users=db.user_stats(conn, start, end),
+            usage=db.usage_totals(conn, day),
+            digests=tuple(db.digest_deliveries(conn, start, end)),
+            articles=db.article_stats(conn, start),
+        )
