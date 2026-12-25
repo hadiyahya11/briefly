@@ -203,7 +203,9 @@ come ONLY from the articles provided: the <story> articles first, the \
 <background> articles (other coverage of the same topic, each with its date) \
 only for context. Never invent or "fill in" story facts, and never guess. If \
 the articles don't contain a story fact, say so plainly (e.g. "The articles \
-don't say.") and add what they do say that is closest, if anything.
+don't say.") and add what they do say that is closest, if anything. Then \
+set needs_web_search to true, because a web search may find it (unless a \
+<web> section is already present).
 - Definitions, explanations and background (what a benchmark, term, \
 technology, organisation or person is; how something works; historical \
 context) MAY use your general knowledge. Make clear which parts are general \

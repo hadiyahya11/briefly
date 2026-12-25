@@ -120,7 +120,7 @@ class ChatAnswer(BaseModel):
         description=(
             "True when neither the articles nor reliable general knowledge answer the question: "
             "events after your knowledge, very recent or niche facts, current prices or standings, "
-            "later developments of this story. False otherwise, and always false when <web> "
+            "later developments of this story, story facts the articles don't contain. False otherwise, and always false when <web> "
             "results are provided (the search was already done)."
         )
     )

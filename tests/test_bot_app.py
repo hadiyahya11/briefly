@@ -1726,6 +1726,32 @@ def test_chat_web_capped_shows_unavailable_note(state, seed_conn, no_search):
     assert bot.texts()[0].endswith(f"<i>{WEB_SEARCH_NOTE}</i>")
 
 
+def test_chat_asked_search_capped_shows_the_note(state, seed_conn, no_search):
+    """The user asked for a search the model didn't flag; with the cap reached the note still shows."""
+    map_story(state, seed_conn)
+    state.web_search = RecordingSearch()
+    state.web_cap = DailyCap(0)
+    state.chat_llm = FakeLLM([chat_reply("The articles say it was paused.")])
+    bot = StubBot()
+
+    ask(bot, state, "Check what happened next")
+
+    assert state.web_search.queries == []
+    (text,) = bot.texts()
+    assert text.endswith(f"<i>{WEB_SEARCH_NOTE}</i>")
+
+
+def test_chat_asked_search_disabled_has_no_note(state, seed_conn, no_search):
+    map_story(state, seed_conn)
+    state.web_search = None
+    state.chat_llm = FakeLLM([chat_reply("The articles say it was paused.")])
+    bot = StubBot()
+
+    ask(bot, state, "Check what happened next")
+
+    assert WEB_SEARCH_NOTE not in bot.texts()[0]
+
+
 def test_chat_uses_the_shared_web_cap(state, seed_conn, no_search):
     map_story(state, seed_conn)
     state.web_search = RecordingSearch()

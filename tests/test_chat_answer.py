@@ -1335,3 +1335,230 @@ def test_web_search_ran_from_answer_question(conn, search, case, ran):
 
     assert result.web_search_ran is ran
     assert (web.queries != []) is ran
+
+
+# --- "asked" trigger: the question itself asks for a search ----------------------------------
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Check what happened next",
+        "what happened next?",
+        "Any updates on this?",
+        "search for the report",
+        "What is the latest on X?",
+        "Can you look it up?",
+        "What is happening right now?",
+        "what happened after that",
+        "anything new since then?",
+        "google it",
+        "check online for reviews",
+        "do a web search",
+    ],
+)
+def test_asks_for_search_matches_requests_for_newer_news(question):
+    assert chat.asks_for_search(question) is True
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Why did the agents write poems?",
+        "Why does it matter now?",  # bare "now" is too common to count
+        "What did they say today?",  # bare "today" too
+        "Who checked the code?",  # "checked" is not "check"
+        "Do checkpoints help?",
+        "Researchers said",  # "search" inside a word
+        "",
+        "Is it still paused currently?",
+        # reviewer false positives: trigger words used in ordinary questions
+        "How does Google make money from this?",
+        "How does this compare to Google Gemini?",
+        "Why is search hard for LLMs?",
+        "What is a check digit?",
+        "Check the numbers again",
+        "Can you double-check that claim?",
+        "Is this the latest version of GPT?",
+        "Who are the latest signatories?",
+        "What did they announce this week?",
+        "Did the team update on that?",
+        "What happened after the merger in 2010?",
+        "Are they still searching for survivors?",
+        "Did they fact-check it?",
+    ],
+)
+def test_asks_for_search_ignores_ordinary_questions(question):
+    assert chat.asks_for_search(question) is False
+
+
+def test_asked_articles_answer_to_check_what_happened_next_searches(conn, search):
+    """Live regression: Flash-Lite answered this from the articles and never flagged it."""
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(cited=[sent.story.article_ids[0]], source="articles"), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, web, question="Check what happened next")
+
+    assert result.web_trigger == "asked"
+    assert result.web_search == "used"
+    assert llm.call_count == 2 == result.llm_calls
+    assert len(web.queries) == 1
+    assert "Check what happened next" in web.queries[0]
+    assert web.queries[0] == chat.fallback_query(sent.story.headline, "Check what happened next")
+
+
+def test_asked_uses_the_model_search_query_when_present(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(source="articles", search_query="  artemis  delay \n update "), web_reply()])
+
+    result = ask_web(conn, sent, llm, web, question="Any updates on this?")
+
+    assert web.queries == ["artemis delay update"]
+    assert result.search_query == "artemis delay update"
+
+
+def test_flag_wins_over_asked(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([flag_reply(), web_reply()])
+
+    assert ask_web(conn, sent, llm, FakeSearch(), question="What happened next?").web_trigger == "flag"
+
+
+def test_asked_wins_over_general(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5, general_limit=3)
+    llm = FakeLLM([reply(source="general"), web_reply()])
+
+    result = ask_web(conn, sent, llm, FakeSearch(), question="What's the latest?", web_cap=cap)
+
+    assert result.web_trigger == "asked"
+    assert cap.used(NOW, general=True) == 0
+
+
+def test_asked_searches_with_search_on_general_off(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(source="articles"), web_reply()])
+
+    result = ask_web(conn, sent, llm, web, question="Can you look it up?", search_on_general=False)
+
+    assert result.web_trigger == "asked"
+    assert len(web.queries) == 1
+
+
+def test_asked_takes_a_plain_cap_slot(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5, general_limit=3)
+
+    ask_web(conn, sent, FakeLLM([reply(), web_reply()]), FakeSearch(), web_cap=cap, question="Any news?")
+
+    assert cap.used(NOW) == 1 and cap.used(NOW, general=True) == 0
+
+
+def test_asked_not_blocked_by_an_exhausted_general_sub_limit(conn, search):
+    sent = sent_story(conn)
+    cap = DailyCap(5, general_limit=1)
+    cap.try_acquire(NOW, general=True)
+
+    result = ask_web(conn, sent, FakeLLM([reply(), web_reply()]), FakeSearch(), web_cap=cap, question="Any news?")
+
+    assert result.web_search == "used"
+
+
+def test_asked_with_search_disabled_gets_no_unavailable_note(conn, search):
+    """No search configured at all: a note on every such question would only nag."""
+    sent = sent_story(conn)
+    llm = FakeLLM([reply()])
+
+    result = ask_web(conn, sent, llm, None, question="What happened next?")
+
+    assert result.web_trigger == "asked"
+    assert result.web_search == "disabled"
+    assert result.web_search_unavailable is False
+    assert llm.call_count == 1
+
+
+def test_asked_with_global_cap_reached_gets_the_unavailable_note(conn, search):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([reply()]), FakeSearch(), web_cap=DailyCap(0), question="What happened next?")
+
+    assert result.web_search == "capped"
+    assert result.web_search_unavailable is True
+
+
+@pytest.mark.parametrize("web", [FakeSearch(error=WebSearchError("down")), FakeSearch(results=[])],
+                         ids=["failed", "empty"])
+def test_asked_with_failing_or_empty_search_gets_the_unavailable_note(conn, search, web):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([reply()]), web, question="What happened next?")
+
+    assert result.web_search in ("failed", "empty")
+    assert result.web_search_unavailable is True
+
+
+def test_asked_with_slow_first_call_gets_the_unavailable_note(conn, search):
+    sent = sent_story(conn)
+
+    result = ask_web(conn, sent, FakeLLM([reply()]), FakeSearch(), question="What happened next?",
+                     clock=Ticks(0.0, 100.0), skip_after_seconds=30)
+
+    assert result.web_search == "skipped"
+    assert result.web_search_unavailable is True
+
+
+def test_asked_used_but_nothing_cited_is_found_nothing(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([reply(), web_reply("Nothing new.", source="articles")])
+
+    result = ask_web(conn, sent, llm, FakeSearch(), question="What happened next?")
+
+    assert result.web_search == "used"
+    assert result.web_search_found_nothing is True
+    assert result.web_search_unavailable is False
+
+
+def test_asked_used_and_cited_is_not_found_nothing(conn, search):
+    sent = sent_story(conn)
+    llm = FakeLLM([reply(), web_reply(web_cited=[1])])
+
+    result = ask_web(conn, sent, llm, FakeSearch(), question="What happened next?")
+
+    assert result.web_search_found_nothing is False
+    assert result.web_search_unavailable is False
+
+
+def test_asked_not_allowed_is_capped_with_the_note(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    cap = DailyCap(5)
+
+    result = ask_web(conn, sent, FakeLLM([reply()]), web, web_cap=cap, allow_web=False, question="Any updates?")
+
+    assert result.web_trigger == "asked"
+    assert result.web_search == "capped"
+    assert web.queries == []
+    assert cap.used(NOW) == 0
+    assert result.web_search_unavailable is True
+
+
+def test_ordinary_question_answered_from_articles_never_searches(conn, search):
+    sent = sent_story(conn)
+    web = FakeSearch()
+    llm = FakeLLM([reply(cited=[sent.story.article_ids[0]], source="articles", search_query="stray")])
+
+    result = ask_web(conn, sent, llm, web, question="Why did the agents write poems?")
+
+    assert result.web_trigger == "none"
+    assert result.web_search == "not-needed"
+    assert web.queries == []
+    assert result.web_search_unavailable is False
+
+
+def test_chat_system_tells_the_model_to_flag_missing_story_facts():
+    flat = " ".join(CHAT_SYSTEM.split())
+    assert "Then set needs_web_search to true, because a web search may find it" in flat
+    assert "unless a <web> section is already present" in flat

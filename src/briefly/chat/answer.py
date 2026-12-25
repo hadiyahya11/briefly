@@ -24,28 +24,32 @@ for story facts); ``source`` says which, and is sanity-checked against the
 citations (``reconcile_source``).
 
 **Web search (two stages).** When that first answer sets
-``needs_web_search``, or relies on general knowledge (source "general" or
-"mixed", with ``WEB_SEARCH_ON_GENERAL_KNOWLEDGE``: the model rarely flags
-niche terms it can describe vaguely), and a search function is configured
-and the daily cap allows it, the model's ``search_query`` (or else the
-question; capped, never logged) goes to the web search, and a **second**
-call gets the same prompt plus a ``<web>`` block of results. Its
-``needs_web_search`` is ignored: at most two LLM calls and one search per
-question, no loops. Whenever the search can't help (disabled, capped,
+``needs_web_search``, or the question itself asks for a search
+(``asks_for_search``: "check online", "what happened next", "any news"...,
+decided in code because Flash-Lite answers those from the articles and
+never flags them), or the answer relies on general knowledge (source
+"general" or "mixed", with ``WEB_SEARCH_ON_GENERAL_KNOWLEDGE``: the model
+rarely flags niche terms it can describe vaguely), and a search function
+is configured and the daily cap allows it, the model's ``search_query``
+(or else the question; capped, never logged) goes to the web search, and
+a **second** call gets the same prompt plus a ``<web>`` block of results.
+Its ``needs_web_search`` is ignored: at most two LLM calls and one search
+per question, no loops. Whenever the search can't help (disabled, capped,
 skipped because the first call was already slow, failed, no results, or
-the second call fails for any reason), the first answer is
-returned as it is (``ChatReply.web_search``); the bot then says a web
-search would help but isn't available only if the model flagged it. A
-chat that used up its own daily searches (``allow_web=False``, the bot's
-per-user cap) is treated like the global cap: status "capped". The
-first call always runs without web results, so an answer purely from the
-articles costs one call and no search credit.
+the second call fails for any reason), the first answer is returned as it
+is (``ChatReply.web_search``); the bot then says a web search would help
+but isn't available only if the model flagged it, or the user asked for
+one and search is configured. A chat that used up its own daily searches
+(``allow_web=False``, the bot's per-user cap) is treated like the global
+cap: status "capped". The first call always runs without web results, so
+an answer purely from the articles costs one call and no search credit.
 
 ``answer_question`` doesn't save anything: the caller records the turns only
 once the answer has been delivered, so a failed send leaves no half-turn in
 the history.
 """
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
@@ -68,9 +72,51 @@ logger = logging.getLogger(__name__)
 
 # what happened to the web search for one question (ChatReply.web_search, logged)
 WebSearchStatus = Literal["not-needed", "disabled", "capped", "skipped", "failed", "empty", "used"]
-# why a search was attempted: the model's needs_web_search flag, a first answer
-# relying on general knowledge (config.WEB_SEARCH_ON_GENERAL_KNOWLEDGE), or not at all
-WebTrigger = Literal["flag", "general", "none"]
+# why a search was attempted, in order of precedence: the model's needs_web_search
+# flag, the question asking for one (asks_for_search), a first answer relying on
+# general knowledge (config.WEB_SEARCH_ON_GENERAL_KNOWLEDGE), or not at all
+WebTrigger = Literal["flag", "asked", "general", "none"]
+
+# An explicit request for a search, or a phrase meaning "news newer than the
+# articles". Each match can spend one of the user's daily searches, so a bare
+# word is never enough: "search", "google" and "check" need a request form
+# ("search for", "google it", "check online"), and "latest" needs news/updates
+# ("Is this the latest version?" doesn't count). Ordinary words like "now",
+# "today", "currently" and "this week" don't count either: they're too common.
+_ASKS_FOR_SEARCH = re.compile(
+    r"""\b(?:
+        check\s+(?:it\s+|that\s+|this\s+)?(?:online|on\s+the\s+(?:web|internet)|the\s+(?:web|internet|news)|for\s+(?:news|updates?))
+      | search\s+(?:for|online|the\s+(?:web|internet)|it|that|this)
+      | (?:do|run)\s+a\s+(?:web\s+)?search
+      | web\s+search
+      | google\s+(?:it|that|this|for)
+      | look\s+(?:it\s+)?up
+      | look\s+online
+      | latest\s+(?:news|updates?|developments?|on)
+      | what'?s\s+the\s+latest
+      | (?:any|latest|new)\s+(?:news|updates?)
+      | recent\s+news
+      | what\s+happen(?:ed|s)\s+next
+      | what\s+happened\s+(?:since|then|later)
+      | what\s+happened\s+after\s+(?:that|this)
+      | since\s+then
+      | right\s+now
+      | as\s+of\s+(?:now|today)
+    )\b""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def asks_for_search(question: str) -> bool:
+    """Whether the user's question itself asks for a web search or for news newer than the articles.
+
+    Decided in code, on the question only: the chat model (Flash-Lite)
+    answers "check what happened next" from what the articles say happened
+    after the event, and never sets ``needs_web_search`` for it. A regex is
+    predictable and free; the cost of a false positive is one search credit,
+    so the patterns stay narrow.
+    """
+    return _ASKS_FOR_SEARCH.search(question) is not None
 
 
 @dataclass(frozen=True)
@@ -122,23 +168,30 @@ class ChatReply:
 
     @property
     def web_search_unavailable(self) -> bool:
-        """The model said only the web could answer, and no search produced this answer: a note says so.
+        """The model or the user wanted a web search, and no search produced this answer: a note says so.
 
-        Only for the "flag" trigger: a general-knowledge answer whose
+        For the "flag" and "asked" triggers: a general-knowledge answer whose
         verification search couldn't run is still a complete answer (and
-        labelled as general knowledge), so it gets no note.
+        labelled as general knowledge), so it gets no note. For "asked", a
+        deployment with no search configured ("disabled") gets no note
+        either: it would nag on every such question; "capped" and
+        "skipped" still get it.
         """
-        return self.needs_web_search and self.web_search != "used"
+        if self.web_search == "used":
+            return False
+        if self.needs_web_search:
+            return True
+        return self.web_trigger == "asked" and self.web_search != "disabled"
 
     @property
     def web_search_found_nothing(self) -> bool:
-        """The model asked for a search, it ran, and the answer used none of it: a note says it was tried.
+        """The model or the user asked for a search, it ran, and the answer used none of it: a note says it was tried.
 
-        Only for the "flag" trigger: after a general-knowledge search, an
+        Only for the "flag" and "asked" triggers: after a general-knowledge search, an
         answer that cites no web result is simply the first answer confirmed
         (or the articles sufficed), nothing the user needs to be told.
         """
-        return self.web_trigger == "flag" and self.web_search == "used" and not self.web_results_used
+        return self.web_trigger in ("flag", "asked") and self.web_search == "used" and not self.web_results_used
 
 
 def reconcile_source(
@@ -359,9 +412,11 @@ def answer_question(
     ``now`` (aware) dates the background window and the daily cap.
     ``web_search`` (None = disabled) and ``web_cap`` (None = no cap) are
     injected, so tests run without network; see the module docstring for
-    the two-stage flow. ``search_on_general`` also searches when the first
-    answer's (reconciled) source is "general" or "mixed", i.e. it relies on
-    the model's own knowledge. When the first call alone took more than
+    the two-stage flow. A question that ``asks_for_search`` searches even
+    when the model didn't flag it (whatever ``search_on_general``), and
+    takes a normal cap slot. ``search_on_general`` also searches when the
+    first answer's (reconciled) source is "general" or "mixed", i.e. it
+    relies on the model's own knowledge. When the first call alone took more than
     ``skip_after_seconds`` (``clock``, injectable for tests), there is no
     search and no second call (status "skipped"). ``allow_web=False`` (the
     chat's own daily searches are used up) behaves like the global cap: no
@@ -406,6 +461,8 @@ def answer_question(
     trigger: WebTrigger = "none"
     if first.needs_web_search:
         trigger = "flag"
+    elif asks_for_search(question):
+        trigger = "asked"
     elif search_on_general and first_source in ("general", "mixed"):
         trigger = "general"
     search_query = (
