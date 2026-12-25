@@ -33,7 +33,13 @@ CLUSTER_WINDOW_HOURS = 36
 # F0.5 because a wrong merge corrupts a summary while a missed one only drops a
 # source. One day of data and 34 positive pairs: re-run the eval as data grows.
 CLUSTER_DISTANCE_THRESHOLD = 0.19
+# Stories per topic in a built digest (one LLM call ranks and summarizes them).
 STORIES_PER_TOPIC = 5
+# The per-user choices of /stories (NULL in users.stories = STORIES_PER_TOPIC).
+# Delivery only trims a built digest (its first N stories are the best ranked),
+# so the largest choice must be STORIES_PER_TOPIC: a larger one couldn't be
+# served without building more stories.
+STORIES_CHOICES = (3, STORIES_PER_TOPIC)
 ARTICLE_RETENTION_DAYS = 10
 
 # LLM (Gemini). Model availability on the free tier changes often: on 2026-12-08

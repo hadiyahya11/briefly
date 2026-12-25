@@ -9,6 +9,7 @@ import pytest
 
 from briefly import db
 from briefly.bot import pipeline
+from briefly.bot.format import format_digest_header
 from briefly.bot.pipeline import LockedQdrant, OutgoingMessage
 from briefly.digest.digest import fake_digest_llm
 from briefly.llm.client import FakeLLM, LLMError
@@ -278,6 +279,92 @@ def test_load_digest_messages_none_does_not_need_the_database(tmp_path):
 
     assert len(messages) == 1
     assert not missing.exists()
+
+
+# --- limit_stories ----------------------------------------------------------------------
+
+
+DAY = date(2026, 12, 14)
+
+
+def full_digest(n=5, label="AI & Tech", day=DAY):
+    """A digest's messages as digest_messages builds them: a header, then ``n`` stories (ids 11..)."""
+    header = OutgoingMessage(
+        format_digest_header(label, day, n), header=pipeline.DigestHeader(label, day)
+    )
+    return [header] + [OutgoingMessage(f"story {k}", story_id=10 + k) for k in range(1, n + 1)]
+
+
+def test_limit_stories_keeps_the_first_n_stories_in_order():
+    limited = pipeline.limit_stories(full_digest(5), 3)
+
+    assert [m.story_id for m in limited] == [None, 11, 12, 13]
+    assert [m.text for m in limited[1:]] == ["story 1", "story 2", "story 3"]
+
+
+def test_limit_stories_rebuilds_the_header_with_the_count_sent():
+    limited = pipeline.limit_stories(full_digest(5), 3)
+
+    assert "Top 3 stories." in limited[0].text
+    assert "Top 5" not in limited[0].text
+    assert limited[0].text == format_digest_header("AI & Tech", DAY, 3)
+    assert limited[0].header == pipeline.DigestHeader("AI & Tech", DAY)
+
+
+def test_limit_stories_header_keeps_its_own_day():
+    """A previous day's digest (re-sent) keeps that day in its header, not today's."""
+    yesterday = DAY - timedelta(days=1)
+
+    limited = pipeline.limit_stories(full_digest(5, day=yesterday), 3)
+
+    assert limited[0].text == format_digest_header("AI & Tech", yesterday, 3)
+    assert "Sunday 13 December" in limited[0].text
+
+
+def test_limit_stories_leaves_a_plain_header_alone():
+    messages = [OutgoingMessage("plain header")] + full_digest(5)[1:]
+
+    limited = pipeline.limit_stories(messages, 3)
+
+    assert limited[0] == OutgoingMessage("plain header")
+    assert len(limited) == 4
+
+
+@pytest.mark.parametrize("n", [5, 6])
+def test_limit_stories_n_at_or_above_total_is_unchanged(n):
+    messages = full_digest(5)
+
+    limited = pipeline.limit_stories(messages, n)
+
+    assert limited == messages
+    assert limited is not messages  # a new list: the shared digest is never mutated
+
+
+def test_limit_stories_header_only_digest_is_unchanged():
+    messages = pipeline.digest_messages(None, [], "Science", DAY)
+
+    assert pipeline.limit_stories(messages, 3) == messages
+
+
+def test_limit_stories_does_not_touch_the_input():
+    messages = full_digest(5)
+    before = list(messages)
+
+    pipeline.limit_stories(messages, 3)
+
+    assert messages == before
+
+
+def test_limit_stories_on_a_real_digest(db_path, setup_conn):
+    seed_digest(setup_conn, stories=tuple(((f"S{k}", True),) for k in range(5)))
+    digest = pipeline.find_today_digest(db_path, "ai", NOW, PARIS)
+    messages = pipeline.load_digest_messages(db_path, digest, "AI & Tech", DAY)
+
+    limited = pipeline.limit_stories(messages, 3)
+
+    assert [m.story_id for m in limited] == [None] + [s.id for s in digest.stories[:3]]
+    assert "Top 3 stories." in limited[0].text
+    assert limited[3].text.startswith("<b>3. Headline 3</b>")
 
 
 # --- record_story_messages / lookup_story ---------------------------------------------
@@ -814,6 +901,19 @@ def test_save_paused_creates_a_missing_user(db_path):
     assert pipeline.save_paused(db_path, 5, True, NOW).paused is True
 
 
+@pytest.mark.parametrize("n", [3, 5])
+def test_save_stories_updates_and_returns_the_user(db_path, n):
+    pipeline.touch_user(db_path, 1, NOW)
+
+    assert pipeline.save_stories(db_path, 1, n, NOW).stories == n
+    assert user(db_path, 1).stories == n
+
+
+def test_save_stories_creates_a_missing_user(db_path):
+    assert pipeline.save_stories(db_path, 5, 3, NOW).stories == 3
+    assert user(db_path, 5) is not None
+
+
 def test_mark_delivered_records_and_commits(db_path, setup_conn):
     for chat_id in (1, 2):
         pipeline.touch_user(db_path, chat_id, NOW)
@@ -908,7 +1008,7 @@ def old_database(tmp_path):
 def test_init_database_returns_the_added_columns(tmp_path):
     path = old_database(tmp_path)
 
-    assert pipeline.init_database(path) == {"users": ["paused", "last_digest_on"]}
+    assert pipeline.init_database(path) == {"users": ["paused", "last_digest_on", "stories"]}
     assert pipeline.init_database(path) == {}
 
 
@@ -1133,3 +1233,17 @@ def test_collect_stats_uses_the_local_day_bounds(db_path, setup_conn):
 
     assert len(pipeline.collect_stats(db_path, TODAY, PARIS).digests) == 1
     assert pipeline.collect_stats(db_path, TODAY - timedelta(days=1), PARIS).digests == ()
+
+
+def test_collect_stats_counts_stories_choices(db_path):
+    for chat_id in (1, 2, 3):
+        pipeline.touch_user(db_path, chat_id, NOW)
+    pipeline.save_stories(db_path, 1, 3, NOW)
+
+    stats = pipeline.collect_stats(db_path, TODAY, PARIS)
+
+    assert stats.stories == ((3, 1), (5, 2))
+
+
+def test_collect_stats_no_users_has_no_stories_choices(db_path):
+    assert pipeline.collect_stats(db_path, TODAY, PARIS).stories == ()

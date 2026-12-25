@@ -171,11 +171,23 @@ def build_today_digest(
 
 
 @dataclass(frozen=True)
+class DigestHeader:
+    """What a digest's header message is made of, so it can be re-rendered for fewer stories."""
+
+    topic_label: str
+    day: date
+
+
+@dataclass(frozen=True)
 class OutgoingMessage:
-    """One message to send: HTML text, and the story it shows (None for a header)."""
+    """One message to send: HTML text, and the story it shows (None for a header).
+
+    ``header`` is set on a digest's header message only (see ``limit_stories``).
+    """
 
     text: str
     story_id: int | None = None
+    header: DigestHeader | None = None
 
 
 def digest_messages(
@@ -183,11 +195,42 @@ def digest_messages(
 ) -> list[OutgoingMessage]:
     """A header, then one message per story (pure: ``articles`` are the stories' article rows)."""
     stories = digest.stories if digest is not None else ()
-    messages = [OutgoingMessage(format_digest_header(topic_label, day, len(stories)))]
+    header = DigestHeader(topic_label, day)
+    messages = [OutgoingMessage(format_digest_header(topic_label, day, len(stories)), header=header)]
     for story in stories:
         text = format_story(story, articles, rank=story.rank, topic_label=topic_label)
         messages.append(OutgoingMessage(text, story.id))
     return messages
+
+
+def limit_stories(messages: Sequence[OutgoingMessage], n: int) -> list[OutgoingMessage]:
+    """A topic's messages with only the first ``n`` story messages (pure); other messages are kept.
+
+    The digest is built once per topic and day with ``STORIES_PER_TOPIC``
+    stories, already ranked best first, and each user's ``/stories`` choice
+    only trims it at send time: no extra LLM call, and every user of a topic
+    shares the same story ids (so ``chats_already_sent`` and replies work
+    unchanged). When stories are dropped, a header message (``header`` set)
+    is re-rendered with the count actually sent, so it never says "Top 5"
+    above 3 stories; a header without ``header`` (tests, other callers) is
+    kept as it is. ``n`` at or above the number of stories returns the
+    messages unchanged.
+    """
+    total = sum(m.story_id is not None for m in messages)
+    if n >= total:
+        return list(messages)
+    kept = max(n, 0)
+    out: list[OutgoingMessage] = []
+    seen = 0
+    for m in messages:
+        if m.story_id is not None:
+            seen += 1
+            if seen > kept:
+                continue
+        elif m.header is not None:
+            m = OutgoingMessage(format_digest_header(m.header.topic_label, m.header.day, kept), header=m.header)
+        out.append(m)
+    return out
 
 
 def load_digest_messages(
@@ -459,6 +502,14 @@ def save_timezone(db_path: Path, chat_id: int, tz_name: str, now: datetime, defa
         return db.get_user(conn, chat_id)
 
 
+def save_stories(db_path: Path, chat_id: int, n: int, now: datetime) -> db.User:
+    """Store how many stories per topic the user gets (already validated); return the updated user. **Commits.**"""
+    with open_db(db_path) as conn:
+        with conn:
+            _update_or_create(conn, chat_id, now, lambda: db.set_user_stories(conn, chat_id, n))
+        return db.get_user(conn, chat_id)
+
+
 def save_paused(db_path: Path, chat_id: int, paused: bool, now: datetime) -> db.User:
     """Pause or resume the user's daily digest; return the updated user. **Commits.**"""
     with open_db(db_path) as conn:
@@ -549,6 +600,8 @@ class Stats:
     usage: db.UsageTotals
     digests: tuple[db.DigestDelivery, ...]
     articles: db.ArticleStats
+    # (stories per topic, users) pairs, smallest first (db.stories_choices)
+    stories: tuple[tuple[int, int], ...] = ()
 
 
 def collect_stats(db_path: Path, day: date, tz: tzinfo) -> Stats:
@@ -565,4 +618,5 @@ def collect_stats(db_path: Path, day: date, tz: tzinfo) -> Stats:
             usage=db.usage_totals(conn, day),
             digests=tuple(db.digest_deliveries(conn, start, end)),
             articles=db.article_stats(conn, start),
+            stories=tuple(db.stories_choices(conn).items()),
         )

@@ -118,9 +118,10 @@ CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_story ON chat_turns (chat_id, sto
 -- digest (/pause); unrelated to active. digest_time / timezone: when the
 -- daily digest is due (NULL = DIGEST_SEND_TIME / DIGEST_TIMEZONE).
 -- last_digest_on: the user's local date of the last scheduled delivery, so
--- a day is delivered once (restarts included). No names or usernames.
--- paused and last_digest_on came after the table shipped: MIGRATIONS adds
--- them to an older database.
+-- a day is delivered once (restarts included). stories: how many stories
+-- per topic the user gets (/stories; NULL = STORIES_PER_TOPIC). No names or
+-- usernames. paused, last_digest_on and stories came after the table
+-- shipped: MIGRATIONS adds them to an older database.
 CREATE TABLE IF NOT EXISTS users (
     chat_id         INTEGER PRIMARY KEY,
     created_at      TEXT    NOT NULL,        -- ISO-8601 UTC
@@ -131,7 +132,8 @@ CREATE TABLE IF NOT EXISTS users (
     digest_time     TEXT,                    -- "HH:MM", local time in the user's timezone
     timezone        TEXT,                    -- IANA name, e.g. "Europe/London"
     paused          INTEGER NOT NULL DEFAULT 0,
-    last_digest_on  TEXT                     -- "YYYY-MM-DD", the user's local date
+    last_digest_on  TEXT,                    -- "YYYY-MM-DD", the user's local date
+    stories         INTEGER                  -- stories per topic, NULL = the default
 );
 
 -- Milestone 6: fair-use counters, one row per chat and server day
@@ -179,6 +181,7 @@ MIGRATIONS: dict[str, dict[str, str]] = {
     "users": {
         "paused": "INTEGER NOT NULL DEFAULT 0",
         "last_digest_on": "TEXT",
+        "stories": "INTEGER",
     },
 }
 
@@ -724,6 +727,7 @@ class User:
     timezone: str | None = None
     paused: bool = False
     last_digest_on: date | None = None
+    stories: int | None = None  # stories per topic (/stories); None = config.STORIES_PER_TOPIC
 
 
 def _parse_date(value: str | None) -> date | None:
@@ -765,6 +769,7 @@ def _user(row: sqlite3.Row) -> User:
         timezone=row["timezone"],
         paused=bool(row["paused"]),
         last_digest_on=_parse_date(row["last_digest_on"]),
+        stories=row["stories"],
     )
 
 
@@ -892,6 +897,11 @@ def set_user_timezone(conn: sqlite3.Connection, chat_id: int, tz_name: str | Non
 def set_user_paused(conn: sqlite3.Connection, chat_id: int, paused: bool) -> bool:
     """Pause or resume the user's daily digest; False if the user doesn't exist. Doesn't commit."""
     return _update_user(conn, chat_id, "paused", int(paused))
+
+
+def set_user_stories(conn: sqlite3.Connection, chat_id: int, n: int | None) -> bool:
+    """Store how many stories per topic the user gets (validated by the bot; None = the default). Doesn't commit."""
+    return _update_user(conn, chat_id, "stories", n)
 
 
 def set_last_digest_on(conn: sqlite3.Connection, deliveries: Iterable[tuple[int, date]]) -> None:
@@ -1159,6 +1169,14 @@ def user_stats(conn: sqlite3.Connection, start: datetime, end: datetime) -> User
         total=row["total"], active=row["active"], paused=row["paused"],
         new_today=row["new_today"], seen_today=row["seen_today"],
     )
+
+
+def stories_choices(conn: sqlite3.Connection, default: int = config.STORIES_PER_TOPIC) -> dict[int, int]:
+    """Users per stories-per-topic setting (NULL counted as ``default``), e.g. ``{3: 2, 5: 7}``; for ``/stats``."""
+    rows = conn.execute(
+        "SELECT COALESCE(stories, ?) AS n, COUNT(*) AS users FROM users GROUP BY n ORDER BY n", (default,)
+    )
+    return {row["n"]: row["users"] for row in rows}
 
 
 @dataclass(frozen=True)

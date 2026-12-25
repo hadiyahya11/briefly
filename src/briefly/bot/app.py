@@ -21,7 +21,9 @@ greets the user and shows the topic picker (inline buttons, ``t:<key>``
 callbacks, each toggle saved at once); ``/topics`` reopens it. A user who
 blocks the bot is marked inactive on the next ``Forbidden`` and reactivated
 by their next message. ``/pause`` / ``/resume`` stop and restart the daily
-digest, ``/forget`` deletes the chat's data, ``/privacy`` says what's kept.
+digest, ``/stories`` picks 3 or 5 stories per topic (the shared digest is
+trimmed per chat at send time, ``pipeline.limit_stories``), ``/forget``
+deletes the chat's data, ``/privacy`` says what's kept.
 
 Fair use (M6)
 -------------
@@ -97,7 +99,7 @@ import asyncio
 import html
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -402,7 +404,8 @@ async def progress_note(bot, note, build: asyncio.Future, label: str) -> None:
 
 
 async def deliver_topic(
-    bot, state: BotState, topic: Topic, chat_ids: Sequence[int], *, notify_chat: int | None = None
+    bot, state: BotState, topic: Topic, chat_ids: Sequence[int], *, notify_chat: int | None = None,
+    stories: Mapping[int, int] | None = None,
 ) -> bool:
     """Today's digest of ``topic`` (re-sent if built, else built now) to every chat in ``chat_ids``.
 
@@ -410,12 +413,12 @@ async def deliver_topic(
     then ``send_topic`` (outside the lock), so a ``/digest`` never waits
     behind the daily job's long send to every user, only behind a build.
     Callers must *not* hold ``digest_lock`` (an ``asyncio.Lock`` isn't re-entrant).
-    Returns False if the digest couldn't be built.
+    Returns False if the digest couldn't be built. ``stories``: see ``send_topic``.
     """
     messages = await topic_messages(bot, state, topic, notify_chat=notify_chat)
     if messages is None:
         return False
-    await send_topic(bot, state, topic, messages, chat_ids)
+    await send_topic(bot, state, topic, messages, chat_ids, stories=stories)
     return True
 
 
@@ -476,8 +479,15 @@ async def topic_messages(
 async def send_topic(
     bot, state: BotState, topic: Topic, messages: Sequence[OutgoingMessage], chat_ids: Sequence[int],
     *, on_delivered: Callable[[int], Awaitable[None]] | None = None,
+    stories: Mapping[int, int] | None = None,
 ) -> list[int]:
     """Send a topic's messages to each chat in turn (no lock held); return the chats that got all of them.
+
+    ``stories`` maps a chat to how many story messages it gets (its
+    ``/stories`` choice, ``delivery.user_stories``): ``messages`` is the
+    full digest and is trimmed per chat here (``pipeline.limit_stories``),
+    so the digest is still built once for everyone. A chat missing from it
+    gets every story.
 
     One chat failing never stops the others. ``on_delivered(chat_id)`` is
     awaited right after each chat's send succeeds (the tick records the
@@ -499,8 +509,9 @@ async def send_topic(
             logger.info("%s: chat %s deleted its data, skipped", topic.key, chat_id)
             continue
         state.sending.add(chat_id)
+        mine = pipeline.limit_stories(messages, stories[chat_id]) if stories and chat_id in stories else messages
         try:
-            count = await send_digest_messages(bot, state, chat_id, messages)
+            count = await send_digest_messages(bot, state, chat_id, mine)
         except Forbidden:
             # the user blocked the bot (or deleted the chat): stop sending to
             # them until they write again (the access gate reactivates them)
@@ -701,6 +712,7 @@ def help_text(state: BotState) -> str:
         "/digest: today's digest for your topics\n"
         f"/digest &lt;topic&gt;: one topic ({html.escape(keys)})\n"
         "/topics: choose your topics\n"
+        f"/stories: how many stories per topic ({' or '.join(str(n) for n in config.STORIES_CHOICES)})\n"
         "/time: when your daily digest arrives (e.g. /time 07:30)\n"
         "/timezone: your timezone (e.g. /timezone Europe/London)\n"
         "/pause, /resume: stop or restart the daily digest\n"
@@ -884,10 +896,12 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     """/digest [topic]: today's digest of the user's topics (or of one topic), built first if needed.
 
     Without an argument: the user's chosen topics, else the defaults, in
-    catalog order. ``/digest <topic>`` works for any catalog topic.
+    catalog order. ``/digest <topic>`` works for any catalog topic. Either
+    way the user gets their ``/stories`` count per topic.
     """
     state = _state(context)
     chat_id = update.effective_chat.id
+    user: db.User | None = None
     if context.args:
         topic = state.topic(context.args[0])
         if topic is None:
@@ -904,11 +918,16 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if state.digest_lock.locked():  # held only while a digest is being found or built
         await update.effective_message.reply_text("A digest is being built right now; yours follows when it's ready.")
+    if context.args:  # read after the busy notes, so they go out without waiting for the DB
+        user = await asyncio.to_thread(pipeline.get_user, state.db_path, chat_id)
+    stories = {chat_id: delivery.user_stories(user)}
     received = 0
     for topic in topics:
         messages = await topic_messages(context.bot, state, topic, notify_chat=chat_id)
         if messages is not None:
-            received += chat_id in await send_topic(context.bot, state, topic, messages, [chat_id])
+            received += chat_id in await send_topic(
+                context.bot, state, topic, messages, [chat_id], stories=stories
+            )
     # only a complete /digest replaces today's scheduled one: a topic that
     # failed to build (or to send) leaves the day due, so the tick retries it
     # (topics already received are skipped there: chats_already_sent)
@@ -1088,12 +1107,80 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+# /stories: callback data is "stories:<n>", n one of config.STORIES_CHOICES
+STORIES_CALLBACK_PREFIX = "stories:"
+
+
+def stories_keyboard(current: int) -> InlineKeyboardMarkup:
+    """One button per ``config.STORIES_CHOICES`` count, the current one ticked."""
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            f"{'✅ ' if n == current else ''}{n} stories", callback_data=f"{STORIES_CALLBACK_PREFIX}{n}"
+        )
+        for n in config.STORIES_CHOICES
+    ]])
+
+
+def parse_stories_callback(data: str | None) -> int | None:
+    """``"stories:3"`` -> 3; anything else (not one of ``STORIES_CHOICES``) -> None.
+
+    Callback data comes back from the client and can be forged, so the
+    count is checked against the choices (exact match) before it's stored.
+    """
+    if not data or not data.startswith(STORIES_CALLBACK_PREFIX):
+        return None
+    value = data[len(STORIES_CALLBACK_PREFIX):]
+    return next((n for n in config.STORIES_CHOICES if str(n) == value), None)
+
+
+def stories_confirmation(n: int) -> str:
+    return (
+        f"Done: each topic of your digest now shows its top {n} stories, from your next digest. "
+        "Change it anytime with /stories."
+    )
+
+
+async def stories_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/stories: how many stories per topic the digest shows, as buttons (the current choice ticked)."""
+    state = _state(context)
+    user = await _current_user(state, update.effective_chat.id)
+    current = delivery.user_stories(user)
+    choices = " or ".join(str(n) for n in config.STORIES_CHOICES)
+    await update.effective_message.reply_text(
+        f"Each topic of your digest shows its top {current} stories (the ones covered by the most outlets). "
+        f"How many would you like: {choices}?",
+        reply_markup=stories_keyboard(current),
+    )
+
+
+async def stories_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A tap on a /stories button: save the count (re-validated) and replace the buttons with a confirmation.
+
+    The digest itself doesn't change (still built with ``STORIES_PER_TOPIC``
+    stories, once per topic and day): sending trims it per chat.
+    """
+    state = _state(context)
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    n = parse_stories_callback(query.data)
+    if n is None:
+        await _answer(query)
+        logger.info("chat %s: unknown stories button ignored", chat_id)
+        return
+    try:
+        await asyncio.to_thread(pipeline.save_stories, state.db_path, chat_id, n, state.clock())
+    finally:
+        await _answer(query)
+    logger.info("chat %s: stories per topic set", chat_id)
+    await _edit_quietly(query.edit_message_text(stories_confirmation(n)), chat_id)
+
+
 def privacy_text() -> str:
     """The /privacy statement. Keep it accurate when storage, logging or third parties change."""
     return (
         "<b>Privacy</b>\n\n"
         "<b>What I store</b> about this chat: its chat id, when you joined and last used the bot, "
-        "your topics, your delivery time and timezone, whether the digest is paused, which digest "
+        "your topics, how many stories per topic you want, your delivery time and timezone, whether the digest is paused, which digest "
         "messages I sent you, your questions and my answers (to keep the conversation going), and "
         "how many questions, AI calls and web searches you used each day (for the daily limits). "
         "No names or usernames.\n\n"
@@ -1571,11 +1658,15 @@ def stats_text(state: BotState, stats: pipeline.Stats, now: datetime) -> str:
     tz = state.tz
     users, usage, articles = stats.users, stats.usage, stats.articles
     zone = html.escape(getattr(tz, "key", None) or str(tz))
+    # e.g. "; stories per topic: 3 for 2 users, 5 for 7 users" (NULL counted as the default)
+    stories = "; stories per topic: " + ", ".join(
+        f"{n} for {_plural(count, 'user')}" for n, count in stats.stories
+    ) if stats.stories else ""
     lines = [
         f"<b>Briefly stats</b> ({stats.day.isoformat()}, {zone})",
         "",
         f"<b>Users</b>: {users.total} ({users.active} active, {users.paused} paused); "
-        f"today {users.new_today} new, {users.seen_today} seen",
+        f"today {users.new_today} new, {users.seen_today} seen{stories}",
         f"<b>Questions today</b>: {usage.questions} by {_plural(usage.users, 'user')} "
         f"(global cap {usage.questions}/{config.CHAT_QUESTIONS_TOTAL_PER_DAY}, "
         f"{config.CHAT_QUESTIONS_PER_USER_PER_DAY} per user)",
@@ -1812,7 +1903,9 @@ async def _deliver_due(bot, state: BotState) -> None:
             if chat_id in due_days:  # a pending retry was due (and recorded) in an earlier tick
                 marks.setdefault(chat_id, due_days[chat_id])
 
-        await send_topic(bot, state, topic, messages, todo, on_delivered=record)
+        # each chat's /stories count; recipients (due or pending) are all in eligible
+        stories = {c: delivery.user_stories(eligible[c]) for c in todo if c in eligible}
+        await send_topic(bot, state, topic, messages, todo, on_delivered=record, stories=stories)
     # written once, after every topic: a crash before this leaves the chats due,
     # and the next tick sends each only what it's missing (chats_already_sent)
     try:
@@ -1961,6 +2054,7 @@ PUBLIC_COMMANDS = (
     BotCommand("start", "Welcome and topic picker"),
     BotCommand("digest", "Today's digest of your topics (or /digest <topic>)"),
     BotCommand("topics", "Choose your topics"),
+    BotCommand("stories", "How many stories per topic"),
     BotCommand("time", "When your daily digest arrives (/time 07:30)"),
     BotCommand("timezone", "Your timezone (/timezone Europe/London)"),
     BotCommand("pause", "Stop the daily digest"),
@@ -2118,9 +2212,11 @@ def build_application(
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("topics", topics_command))
+    application.add_handler(CommandHandler("stories", stories_command))
     application.add_handler(CallbackQueryHandler(topic_callback, pattern=f"^{TOPIC_CALLBACK_PREFIX}"))
     application.add_handler(CallbackQueryHandler(forget_callback, pattern=f"^{FORGET_CALLBACK_PREFIX}"))
     application.add_handler(CallbackQueryHandler(timezone_callback, pattern=f"^{TZ_CALLBACK_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(stories_callback, pattern=f"^{STORIES_CALLBACK_PREFIX}"))
     application.add_handler(CallbackQueryHandler(stale_callback))
     application.add_handler(CommandHandler("sources", sources_command))
     application.add_handler(CommandHandler("time", time_command))

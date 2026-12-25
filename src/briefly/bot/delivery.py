@@ -88,6 +88,19 @@ def user_send_time(user: db.User, default: time) -> time:
     return default
 
 
+def user_stories(user: db.User | None, default: int = config.STORIES_PER_TOPIC) -> int:
+    """How many stories per topic ``user`` gets: their /stories choice, else ``default``.
+
+    A value outside ``1..default`` (a hand edit, or a choice that no longer
+    exists after ``STORIES_PER_TOPIC`` shrank) falls back to ``default``
+    rather than sending nothing or more than a digest holds.
+    """
+    n = user.stories if user is not None else None
+    if n is not None and 1 <= n <= default:
+        return n
+    return default
+
+
 def local_today(user: db.User, now: datetime, default_tz: tzinfo) -> date:
     """The user's calendar date at ``now``."""
     return now.astimezone(user_zone(user, default_tz)).date()

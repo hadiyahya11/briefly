@@ -1411,14 +1411,14 @@ def old_conn(tmp_path):
 
 
 def test_migrations_list_the_new_users_columns():
-    assert set(db.MIGRATIONS["users"]) == {"paused", "last_digest_on"}
+    assert set(db.MIGRATIONS["users"]) == {"paused", "last_digest_on", "stories"}
 
 
 def test_init_db_migrates_an_old_users_table_and_returns_the_added_columns(old_conn):
     added = db.init_db(old_conn)
 
-    assert added == {"users": ["paused", "last_digest_on"]}
-    assert {"paused", "last_digest_on"} <= set(columns(old_conn))
+    assert added == {"users": ["paused", "last_digest_on", "stories"]}
+    assert {"paused", "last_digest_on", "stories"} <= set(columns(old_conn))
 
 
 def test_init_db_migration_keeps_existing_rows_with_defaults(old_conn):
@@ -2232,3 +2232,64 @@ def test_article_stats_counts_topics_recent_and_last_fetch(conn):
     assert stats.per_topic == {"ai": 2, "science": 1}
     assert stats.fetched_since == 2
     assert stats.last_fetched_at == MORNING
+
+
+# --- per-user story count (/stories) --------------------------------------------------
+
+
+def test_init_db_migration_gives_old_users_a_null_stories(old_conn):
+    db.init_db(old_conn)
+
+    assert "stories" in columns(old_conn)
+    assert db.get_user(old_conn, 1).stories is None
+
+
+def test_new_user_has_no_stories_choice(conn):
+    db.upsert_user_seen(conn, 1, T0)
+
+    assert db.get_user(conn, 1).stories is None
+
+
+@pytest.mark.parametrize("n", [3, 5, None])
+def test_set_user_stories_round_trip(conn, n):
+    db.upsert_user_seen(conn, 1, T0)
+    db.set_user_stories(conn, 1, 4)
+
+    assert db.set_user_stories(conn, 1, n) is True
+    assert db.get_user(conn, 1).stories == n
+
+
+def test_set_user_stories_unknown_user_returns_false(conn):
+    assert db.set_user_stories(conn, 999, 3) is False
+    assert db.count_users(conn) == 0
+
+
+def test_set_user_stories_only_touches_its_user(conn):
+    db.upsert_user_seen(conn, 1, T0)
+    db.upsert_user_seen(conn, 2, T0)
+
+    db.set_user_stories(conn, 1, 3)
+
+    assert db.get_user(conn, 2).stories is None
+
+
+def test_stories_choices_empty_table(conn):
+    assert db.stories_choices(conn) == {}
+
+
+def test_stories_choices_counts_null_as_the_default(conn):
+    for chat_id in (1, 2, 3, 4):
+        db.upsert_user_seen(conn, chat_id, T0)
+    db.set_user_stories(conn, 1, 3)
+    db.set_user_stories(conn, 2, 3)
+    db.set_user_stories(conn, 3, 5)  # explicit 5, merged with the NULL user 4
+
+    assert db.stories_choices(conn, default=5) == {3: 2, 5: 2}
+
+
+def test_stories_choices_is_ordered_smallest_first(conn):
+    for chat_id in (1, 2):
+        db.upsert_user_seen(conn, chat_id, T0)
+    db.set_user_stories(conn, 2, 3)
+
+    assert list(db.stories_choices(conn, default=5)) == [3, 5]

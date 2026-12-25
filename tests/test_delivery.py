@@ -393,3 +393,24 @@ def test_delivery_status_delivered_before_todays_time():
 
 def test_delivery_status_inactive_after_the_time_is_tomorrow():
     assert status(user(active=False), utc(2026, 12, 15, 9, 0)) == "next one tomorrow at 08:00"
+
+
+# --- user_stories --------------------------------------------------------------------------
+
+
+def test_user_stories_no_user_is_the_default():
+    assert delivery.user_stories(None, default=5) == 5
+
+
+@pytest.mark.parametrize(
+    "stored, expected",
+    [(None, 5), (3, 3), (5, 5), (1, 1), (0, 5), (-2, 5), (7, 5)],
+)
+def test_user_stories_keeps_a_valid_choice_else_the_default(stored, expected):
+    assert delivery.user_stories(user(stories=stored), default=5) == expected
+
+
+def test_user_stories_default_is_stories_per_topic():
+    from briefly import config
+
+    assert delivery.user_stories(None) == config.STORIES_PER_TOPIC

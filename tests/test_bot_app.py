@@ -791,7 +791,7 @@ def test_post_init_opens_resources_and_sets_menu(state, tmp_path):
         assert spy.real.collection_exists(config.COLLECTION)  # ensure_collection ran
         assert state.llm.model == "from-factory"
         assert [c.command for c in bot.commands] == [
-            "start", "digest", "topics", "time", "timezone", "pause", "resume", "sources", "privacy", "forget", "help",
+            "start", "digest", "topics", "stories", "time", "timezone", "pause", "resume", "sources", "privacy", "forget", "help",
         ]
     finally:
         spy.real.close()
@@ -2939,12 +2939,13 @@ def test_stale_callback_is_answered(open_state):
 
 def test_build_application_routes_picker_taps_and_other_buttons(tmp_path):
     application = build(tmp_path / "x.sqlite", with_jobs=False)
-    picker, forget, tz, stale = [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)]
+    picker, forget, tz, stories, stale = [h for h in application.handlers[0] if isinstance(h, CallbackQueryHandler)]
     bot = StubBot()
 
     assert picker.callback is app.topic_callback and stale.callback is app.stale_callback
     assert forget.callback is app.forget_callback and forget.check_update(make_callback(bot, "forget:yes"))
     assert tz.callback is app.timezone_callback and tz.check_update(make_callback(bot, "tz:Asia/Tokyo"))
+    assert stories.callback is app.stories_callback and stories.check_update(make_callback(bot, "stories:3"))
     assert picker.check_update(make_callback(bot, "t:ai"))
     assert not picker.check_update(make_callback(bot, "x:ai"))
     assert stale.check_update(make_callback(bot, "x:ai"))
@@ -4598,3 +4599,269 @@ def test_schedule_jobs_runs_ingest_once_at_start_even_when_late_then_every_inter
     repeating = jobs["ingest"]
     assert repeating.callback is app.ingest_job
     assert repeating.job.trigger.interval == timedelta(hours=config.INGEST_EVERY_HOURS)
+
+
+# --- per-user story count (/stories) -------------------------------------------------------
+
+
+FIVE = tuple(((f"Outlet{k}", True),) for k in range(5))
+
+
+@pytest.fixture
+def builds5(monkeypatch):
+    """Digest builds that save a five-story digest; ``calls`` lists the topics built."""
+    ctl = SimpleNamespace(calls=[])
+
+    def fake_build(db_path, qdrant, llm, topic, now, tz):
+        ctl.calls.append(topic.key)
+        conn = db.connect(db_path)
+        try:
+            seed_digest(conn, topic=topic.key, created_at=now, stories=FIVE)
+        finally:
+            conn.close()
+        return pipeline.find_today_digest(db_path, topic.key, now, tz)
+
+    monkeypatch.setattr(app.pipeline, "build_today_digest", fake_build)
+    return ctl
+
+
+def five_story_messages(state, seed_conn):
+    """Today's seeded five-story AI digest as the messages send_topic gets."""
+    seed_digest(seed_conn, stories=FIVE)
+    digest = pipeline.find_today_digest(state.db_path, "ai", NOW, PARIS)
+    return pipeline.load_digest_messages(state.db_path, digest, AI.label, NOW.astimezone(PARIS).date())
+
+
+def headers_to(bot, chat_id):
+    return [t for t in bot.texts(chat_id) if t.startswith("<b>AI &amp; Tech</b>")]
+
+
+# parse_stories_callback / stories_keyboard
+
+
+@pytest.mark.parametrize("data, expected", [("stories:3", 3), ("stories:5", 5)])
+def test_parse_stories_callback_valid_choices(data, expected):
+    assert app.parse_stories_callback(data) == expected
+
+
+@pytest.mark.parametrize(
+    "data", ["stories:4", "stories:5x", "stories: 5", "stories:05", "stories:", "tz:3", "3", "", None]
+)
+def test_parse_stories_callback_forged_or_unknown_is_none(data):
+    assert app.parse_stories_callback(data) is None
+
+
+def test_stories_keyboard_one_button_per_choice_current_ticked():
+    markup = app.stories_keyboard(3)
+
+    assert buttons(markup) == [("✅ 3 stories", "stories:3"), ("5 stories", "stories:5")]
+
+
+# /stories and its buttons
+
+
+def test_stories_command_ticks_the_default_for_a_new_user(tick_state):
+    subscribe(tick_state, CHAT)
+
+    bot = command(tick_state, "stories")
+
+    (_, text, kwargs), = bot.sent
+    assert "top 5 stories" in text
+    assert buttons(kwargs["reply_markup"]) == [("3 stories", "stories:3"), ("✅ 5 stories", "stories:5")]
+
+
+def test_stories_command_ticks_the_users_choice(tick_state):
+    subscribe(tick_state, CHAT)
+    pipeline.save_stories(tick_state.db_path, CHAT, 3, NOW)
+
+    bot = command(tick_state, "stories")
+
+    (_, text, kwargs), = bot.sent
+    assert "top 3 stories" in text
+    assert buttons(kwargs["reply_markup"])[0] == ("✅ 3 stories", "stories:3")
+
+
+def test_stories_command_for_a_missing_user_registers_them(tick_state):
+    bot = command(tick_state, "stories")
+
+    assert user_of(tick_state, CHAT) is not None
+    assert len(bot.sent) == 1
+
+
+def test_stories_button_saves_answers_and_edits(tick_state):
+    subscribe(tick_state, CHAT)
+    bot = StubBot()
+
+    run(app.stories_callback(make_callback(bot, "stories:3"), make_context(bot, tick_state)))
+
+    assert user_of(tick_state, CHAT).stories == 3
+    assert bot.answers == [("cb1", None, False)]
+    assert len(bot.edits) == 1 and "top 3 stories" in bot.edits[0][0]
+    assert bot.sent == []
+
+
+@pytest.mark.parametrize("data", ["stories:4", "stories:5x", "stories:", "stories:-1"])
+def test_stories_button_forged_is_answered_and_nothing_stored(tick_state, data):
+    subscribe(tick_state, CHAT)
+    bot = StubBot()
+
+    run(app.stories_callback(make_callback(bot, data), make_context(bot, tick_state)))
+
+    assert bot.answers == [("cb1", None, False)]
+    assert bot.edits == [] and bot.sent == []
+    assert user_of(tick_state, CHAT).stories is None
+
+
+def test_stories_button_edit_failure_is_only_logged(tick_state, caplog):
+    subscribe(tick_state, CHAT)
+    bot = StubBot(edit_error=BadRequest("Message is not modified"))
+
+    with caplog.at_level(logging.WARNING, logger="briefly.bot.app"):
+        run(app.stories_callback(make_callback(bot, "stories:3"), make_context(bot, tick_state)))
+
+    assert user_of(tick_state, CHAT).stories == 3
+    assert "could not edit the confirmation message" in caplog.text
+
+
+# send_topic with a stories map
+
+
+def test_send_topic_trims_each_chat_to_its_count(state, seed_conn):
+    messages = five_story_messages(state, seed_conn)
+    bot = StubBot()
+
+    result = run(app.send_topic(bot, state, AI, messages, [1, 2], stories={1: 3}))
+
+    assert result == [1, 2]
+    assert len(bot.texts(1)) == 4  # header + 3 stories
+    assert len(story_message_ids(bot, 1, state.db_path)) == 3
+    assert "Top 3 stories." in headers_to(bot, 1)[0]
+    assert len(bot.texts(2)) == 6  # missing from the map: every story
+    assert len(story_message_ids(bot, 2, state.db_path)) == 5
+    assert "Top 5 stories." in headers_to(bot, 2)[0]
+
+
+def test_send_topic_trimmed_chat_gets_the_best_ranked_stories(state, seed_conn):
+    messages = five_story_messages(state, seed_conn)
+    bot = StubBot()
+
+    run(app.send_topic(bot, state, AI, messages, [1], stories={1: 3}))
+
+    stories = [t for t in bot.texts(1) if not t.startswith("<b>AI &amp; Tech</b>")]
+    assert [t.split("</b>")[0] for t in stories] == ["<b>1. Headline 1", "<b>2. Headline 2", "<b>3. Headline 3"]
+
+
+def test_send_topic_records_story_messages_for_the_trimmed_chat_only(state, seed_conn):
+    messages = five_story_messages(state, seed_conn)
+    bot = StubBot()
+
+    run(app.send_topic(bot, state, AI, messages, [1], stories={1: 3}))
+
+    rows = seed_conn.execute("SELECT COUNT(*) FROM story_messages WHERE chat_id = 1").fetchone()[0]
+    assert rows == 3
+
+
+def test_send_topic_without_a_stories_map_sends_everything(state, seed_conn):
+    messages = five_story_messages(state, seed_conn)
+    bot = StubBot()
+
+    run(app.send_topic(bot, state, AI, messages, [1]))
+
+    assert len(story_message_ids(bot, 1, state.db_path)) == 5
+
+
+# the tick and /digest honour the choice
+
+
+def test_tick_sends_each_user_their_story_count(tick_state, builds5):
+    subscribe(tick_state, 1)
+    subscribe(tick_state, 2)
+    pipeline.save_stories(tick_state.db_path, 1, 3, NOW)
+
+    bot = tick(tick_state, utc(2026, 12, 15, 7, 0))
+
+    assert len(story_message_ids(bot, 1, tick_state.db_path)) == 3
+    assert "Top 3 stories." in headers_to(bot, 1)[0]
+    assert len(story_message_ids(bot, 2, tick_state.db_path)) == 5
+    assert "Top 5 stories." in headers_to(bot, 2)[0]
+    assert builds5.calls == ["ai"]  # still built once for both
+
+
+def test_digest_command_honours_the_users_story_count(tick_state, builds5):
+    subscribe(tick_state, CHAT, "ai")
+    pipeline.save_stories(tick_state.db_path, CHAT, 3, NOW)
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest"), make_context(bot, tick_state)))
+
+    assert len(story_message_ids(bot, CHAT, tick_state.db_path)) == 3
+    assert "Top 3 stories." in headers_to(bot, CHAT)[0]
+
+
+def test_digest_command_with_a_topic_honours_the_users_story_count(tick_state, builds5):
+    subscribe(tick_state, CHAT, "ai")
+    pipeline.save_stories(tick_state.db_path, CHAT, 3, NOW)
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, tick_state, args=["ai"])))
+
+    assert len(story_message_ids(bot, CHAT, tick_state.db_path)) == 3
+    assert "Top 3 stories." in headers_to(bot, CHAT)[0]
+
+
+def test_digest_command_default_user_gets_every_story(tick_state, builds5):
+    subscribe(tick_state, CHAT, "ai")
+    tick_state.clock.now = utc(2026, 12, 15, 6, 0)
+    bot = StubBot()
+
+    run(app.digest_command(make_update(bot, "/digest ai"), make_context(bot, tick_state, args=["ai"])))
+
+    assert len(story_message_ids(bot, CHAT, tick_state.db_path)) == 5
+
+
+# /stats, /help, /privacy
+
+
+def stats_reply(state):
+    bot = StubBot()
+    run(app.stats_command(make_update(bot, "/stats", chat_id=ADMIN), make_context(bot, state)))
+    (_, text, _), = bot.sent
+    return text
+
+
+def test_stats_shows_the_stories_per_topic_split(tick_state):
+    for chat_id in (1, 2, 3):
+        subscribe(tick_state, chat_id)
+    pipeline.save_stories(tick_state.db_path, 1, 3, NOW)
+
+    text = stats_reply(tick_state)
+
+    users_line = next(line for line in text.splitlines() if line.startswith("<b>Users</b>"))
+    assert users_line.endswith("; stories per topic: 3 for 1 user, 5 for 2 users")
+
+
+def test_stats_without_users_omits_the_stories_suffix(tick_state):
+    text = stats_reply(tick_state)
+
+    assert "<b>Users</b>: 0" in text
+    assert "stories per topic" not in text
+
+
+def test_help_lists_stories(state):
+    bot = StubBot()
+
+    run(app.help_command(make_update(bot, "/help"), make_context(bot, state)))
+
+    assert "/stories: how many stories per topic (3 or 5)" in bot.texts(CHAT)[0]
+
+
+def test_privacy_mentions_the_stories_choice():
+    assert "how many stories per topic" in app.privacy_text()
+
+
+def test_public_commands_list_stories_after_topics():
+    names = [c.command for c in app.PUBLIC_COMMANDS]
+
+    assert names.index("stories") == names.index("topics") + 1
