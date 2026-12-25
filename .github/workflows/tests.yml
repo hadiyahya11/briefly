@@ -4,6 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # manual run from the Actions tab: tests, then deploy (optionally an older commit, for rollback)
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit of main to deploy (empty = latest main)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   pytest:
@@ -14,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip 
+          cache: pip
 
       - name: Install dependencies
         run: |
@@ -24,3 +34,42 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+  deploy:
+    needs: pytest
+    # pushes to main, and manual runs started from main (the VM always deploys main or one of its commits)
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    # one deploy at a time; a newer push waits instead of killing a running build
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    # a requirements.lock change rebuilds the dependency layer for 10+ min on the 1 GB VM
+    timeout-minutes: 30
+    steps:
+      - name: Set up the deploy key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # The VM runs scripts/deploy.sh as the key's forced command: the remote
+      # command string is only the sha (validated again on the VM).
+      - name: Deploy over SSH
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          # a push deploys exactly the tested commit; a manual run, the given sha or that commit
+          DEPLOY_SHA: ${{ github.event.inputs.sha || github.sha }}
+        run: |
+          if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::sha must be 7-40 lowercase hex characters"
+            exit 1
+          fi
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
+            "$DEPLOY_USER@$DEPLOY_HOST" "$DEPLOY_SHA"

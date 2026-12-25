@@ -86,10 +86,16 @@ Check in Telegram: send `/start`, then `/stats` from an admin chat.
 
 ## Operations
 
-**Update**
+**Update**: pushes to `main` deploy automatically (see *Auto-deploy* below). By hand, on the VM:
 ```bash
-cd ~/briefly && git pull && docker compose up -d --build
+~/briefly/scripts/deploy.sh      # fetch main, rebuild, restart, wait until the bot is ready
 ```
+The script runs `git fetch` + `git reset --hard origin/main`, `docker compose build` and `docker compose up -d --remove-orphans`. If the container was recreated, it waits up to 180 s for the `bot ready:` log line, then 30 s more, and checks that the container is still running with no restart. Otherwise it prints the last 50 log lines and exits 1. If nothing changed, it says `image and config unchanged, bot not restarted`.
+
+- `git reset --hard` keeps untracked files (`.env`, `data/`) but **discards hand edits to tracked files** on the VM. Change them in git instead.
+- A change to `deploy.sh` itself takes effect from the next deploy (bash has already read the old version).
+- `deploy.sh` must keep its executable bit in git (`git update-index --chmod=+x scripts/deploy.sh`), or the forced command fails.
+- Only dangling images are pruned. If the disk gets tight, run `docker builder prune` now and then to drop the build cache.
 
 **Logs**: `docker compose logs --since 1h bot` (rotated: 3 × 10 MB, see below).
 
@@ -110,13 +116,49 @@ rsync -az ubuntu@<IP>:~/briefly-data-*.tgz backups/
 
 **Rollback**
 ```bash
-git log --oneline -5
-git checkout <good-sha> && docker compose up -d --build
-# back to the latest: git checkout main && docker compose up -d --build
+cd ~/briefly && git log --oneline -5
+scripts/deploy.sh <good-sha>     # back to the latest: scripts/deploy.sh
 ```
+Or from GitHub: Actions → *tests* → *Run workflow* with the sha. The next push to `main` deploys the latest again. The script refuses a commit older than `scripts/deploy.sh` itself (it would break auto-deploy); for those, use `git checkout <sha> && docker compose up -d --build`.
 If a bad version damaged the data, stop the bot, restore the tarball or the `.backup` file into `data/`, `chown -R 1000:1000 data`, then start it.
 
 **Stop**: `docker compose down` (the data stays in `./data`).
+
+### Auto-deploy (GitHub Actions)
+
+**How it works.** Every push to `main` runs the `tests` workflow. When `pytest` passes, the `deploy` job SSHes to the VM with a deploy key. On the VM, that key can only run one command, `scripts/deploy.sh`, which updates the repo to the commit that was tested (it must be on `main`), rebuilds the image and waits until the bot is ready and stays up for 30 s. The job fails if the bot doesn't come up, so a red run in the Actions tab means "look at the logs". Deploys run one at a time (a newer push waits for the running one), with a 30 min timeout: a `requirements.lock` change rebuilds the dependencies, which takes 10+ min on the 1 GB VM.
+
+**Only image changes restart the bot.** A push that changes the image (`src/`, `pyproject.toml`, `requirements.lock`, the `Dockerfile`) recreates the container. A change to `docker-compose.yml` alone does too, because `up -d` recreates a container whose config changed. A push that only changes docs or tests leaves the bot running. A restart runs the start-up ingest, so a burst of code pushes means a burst of ingests (cheap: no LLM calls). Telegram updates sent during the restart are picked up when polling resumes.
+
+**One-time setup**
+
+1. On the laptop, create a key used only for deploys:
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/briefly_deploy -N "" -C briefly-deploy
+   ```
+2. On the VM, add the public key (`~/.ssh/briefly_deploy.pub`) to `~/.ssh/authorized_keys` as one line, with a forced command:
+   ```
+   command="/home/hadiyahya/briefly/scripts/deploy.sh",restrict ssh-ed25519 AAAA... briefly-deploy
+   ```
+3. On the laptop, record the VM's host key, so the runner can check it is talking to the real VM:
+   ```bash
+   ssh-keyscan -t ed25519 <IP>      # the output line is DEPLOY_KNOWN_HOSTS
+   ssh-keygen -lF <IP>              # the fingerprint your laptop already trusts
+   ssh-keyscan -t ed25519 <IP> | ssh-keygen -lf -   # must show the same fingerprint
+   ```
+   A scan can be intercepted; comparing it with the key you have been using for weeks makes sure it isn't.
+4. Add four repository secrets, with `gh secret set` or in Settings → Secrets and variables → Actions:
+   ```bash
+   gh secret set DEPLOY_SSH_KEY < ~/.ssh/briefly_deploy
+   ssh-keyscan -t ed25519 <IP> | gh secret set DEPLOY_KNOWN_HOSTS
+   gh secret set DEPLOY_HOST --body "<IP>"
+   gh secret set DEPLOY_USER --body "hadiyahya"
+   ```
+5. Test it: Actions → *tests* → *Run workflow* (empty sha). The deploy job should end with `deployed <sha>`.
+
+**Rollback**: Actions → *tests* → *Run workflow* with the commit sha, or `scripts/deploy.sh <sha>` on the VM (see *Rollback* above).
+
+**Why a forced command.** The private key lives in GitHub's secrets, so assume it can leak. With `command="..."`, the VM ignores whatever command the client asks for and runs `scripts/deploy.sh`; `restrict` also turns off port forwarding, agent forwarding and the terminal. The client's command string only reaches the script as `SSH_ORIGINAL_COMMAND`, which it accepts only as a commit sha (7–40 hex characters) that is `main` or an ancestor of it. So a leaked key can redeploy `main` or an older commit of it, but it can't open a shell, read `.env` or touch `data/`. The workflow also passes the sha through an environment variable, never by pasting `${{ }}` into the script, so a crafted input can't inject shell code on the runner.
 
 ## Design notes
 

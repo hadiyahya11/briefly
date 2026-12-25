@@ -38,6 +38,7 @@ Briefly runs 24/7 in **Docker on a free-tier cloud VM** (runbook: [`docs/deploy.
 - **Long polling**, so there are no open ports, no domain and no TLS to manage. The VM only makes outbound HTTPS calls.
 - **State on a bind-mounted volume** (`./data`: SQLite, Qdrant, the model cache), so it survives rebuilds. SQLite is the source of truth, and Qdrant can be rebuilt from it.
 - **Reproducible build:** `requirements.lock` pins every dependency, and the image runs as a non-root user with secrets passed through `env_file`, never baked in.
+- **Auto-deploy:** every push to `main` deploys to the VM over SSH once the tests pass (GitHub Actions, a forced-command deploy key and [`scripts/deploy.sh`](scripts/deploy.sh), which waits for the bot to report ready).
 - **Operations:** `restart: unless-stopped`, graceful shutdown (tini plus a 30 s grace period), size-capped log rotation in line with the 14-day log retention promised in `/privacy`.
 - **Cost control:** the digest runs on Gemini Flash (about 3 calls a day) and chat on Flash-Lite with separate quotas. Per-user and global daily caps keep usage inside the free tiers.
 
