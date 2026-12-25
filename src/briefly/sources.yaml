@@ -58,3 +58,56 @@ topics:
         url: https://www.theguardian.com/uk/sport/rss
       - name: ESPN
         url: https://www.espn.com/espn/rss/news
+
+  # Topics added on 2026-12-25 (feeds and extraction checked that day; see
+  # PROGRESS.md). Dropped candidates: NPR (its article pages reset connections
+  # from our User-Agent and its summaries are ~150-250 chars), MarketWatch (401),
+  # Sky News (403), Yale e360, France 24 environment and Canary Media (too few
+  # recent items). Climate pairs specialists (Carbon Brief, Inside Climate News,
+  # Grist) with the EV/energy trade press (Electrek and CleanTechnica cover the
+  # same launches and policy news) and The Guardian, so stories can overlap.
+  business:
+    label: Business
+    feeds:
+      - name: BBC News
+        url: https://feeds.bbci.co.uk/news/business/rss.xml
+      - name: The Guardian
+        url: https://www.theguardian.com/business/rss
+      - name: CNBC
+        url: https://www.cnbc.com/id/100003114/device/rss/rss.html  # Top News: busier than the Business feed
+      - name: Fortune
+        url: https://fortune.com/feed/
+      - name: DW
+        url: https://rss.dw.com/rdf/rss-en-bus
+
+  world:
+    label: World
+    feeds:
+      - name: BBC News
+        url: https://feeds.bbci.co.uk/news/world/rss.xml
+      - name: The Guardian
+        url: https://www.theguardian.com/world/rss
+      - name: Al Jazeera
+        url: https://www.aljazeera.com/xml/rss/all.xml
+      - name: DW
+        url: https://rss.dw.com/rdf/rss-en-world
+      - name: France 24
+        url: https://www.france24.com/en/rss
+
+  climate:
+    label: Climate & Energy
+    feeds:
+      - name: The Guardian
+        url: https://www.theguardian.com/environment/rss
+      - name: Carbon Brief
+        url: https://www.carbonbrief.org/feed
+      - name: Inside Climate News
+        url: https://insideclimatenews.org/feed/
+        full_text: false  # article pages return 403 to our client; summaries are ~370 chars
+      - name: Electrek
+        url: https://electrek.co/feed/
+      - name: Grist
+        url: https://grist.org/feed/
+      - name: CleanTechnica
+        url: https://cleantechnica.com/feed/
+        full_text: false  # Cloudflare returns 403 to our client (curl gets through); summaries are ~350-600 chars

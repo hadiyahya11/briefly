@@ -240,8 +240,37 @@ def test_load_sources_rejects_non_bool_full_text(tmp_path, value):
         load_sources(path)
 
 
-def test_packaged_sources_yaml_only_physorg_is_summary_only():
+SUMMARY_ONLY_FEEDS = {"Phys.org", "Inside Climate News", "CleanTechnica"}
+
+
+def test_packaged_sources_yaml_summary_only_feeds():
     feeds = [feed for topic in load_sources() for feed in topic.feeds]
 
-    assert {feed.name for feed in feeds if not feed.full_text} == {"Phys.org"}
-    assert all(feed.full_text is True for feed in feeds if feed.name != "Phys.org")
+    assert {feed.name for feed in feeds if not feed.full_text} == SUMMARY_ONLY_FEEDS
+    assert all(feed.full_text is True for feed in feeds if feed.name not in SUMMARY_ONLY_FEEDS)
+
+
+def test_packaged_sources_yaml_has_the_six_topics_in_order():
+    assert [(t.key, t.label) for t in load_sources()] == [
+        ("ai", "AI & Tech"),
+        ("science", "Science"),
+        ("sports", "Sports"),
+        ("business", "Business"),
+        ("world", "World"),
+        ("climate", "Climate & Energy"),
+    ]
+
+
+def test_packaged_sources_yaml_new_topics_have_at_least_four_feeds():
+    """Cross-source clustering needs several outlets covering the same events."""
+    new = {"business", "world", "climate"}
+    counts = {t.key: len(t.feeds) for t in load_sources() if t.key in new}
+
+    assert set(counts) == new
+    assert all(n >= 4 for n in counts.values()), counts
+
+
+def test_packaged_sources_yaml_no_feed_url_repeats_across_topics():
+    urls = [feed.url for topic in load_sources() for feed in topic.feeds]
+
+    assert len(urls) == len(set(urls))

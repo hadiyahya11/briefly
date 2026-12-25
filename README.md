@@ -12,7 +12,7 @@ Most news bots summarize one article at a time. Briefly groups articles from sev
 
 ```mermaid
 flowchart LR
-    A[16 RSS feeds<br/>AI · Science · Sports] -->|feedparser + trafilatura<br/>full text, URL/hash dedupe| B[(SQLite)]
+    A[32 RSS feeds, 6 topics<br/>AI · Science · Sports<br/>Business · World · Climate] -->|feedparser + trafilatura<br/>full text, URL/hash dedupe| B[(SQLite)]
     B -->|FastEmbed bge-small<br/>+ BM25| C[(Qdrant<br/>dense + sparse)]
     C -->|agglomerative clustering<br/>cosine, threshold 0.19| D[Story clusters<br/>ranked by # sources]
     D -->|1 structured Gemini call per topic| E[Daily digest]
@@ -40,7 +40,7 @@ Briefly runs 24/7 in **Docker on a free-tier cloud VM** (runbook: [`docs/deploy.
 - **Reproducible build:** `requirements.lock` pins every dependency, and the image runs as a non-root user with secrets passed through `env_file`, never baked in.
 - **Auto-deploy:** every push to `main` deploys to the VM over SSH once the tests pass (GitHub Actions, a forced-command deploy key and [`scripts/deploy.sh`](scripts/deploy.sh), which waits for the bot to report ready).
 - **Operations:** `restart: unless-stopped`, graceful shutdown (tini plus a 30 s grace period), size-capped log rotation in line with the 14-day log retention promised in `/privacy`.
-- **Cost control:** the digest runs on Gemini Flash (about 3 calls a day) and chat on Flash-Lite with separate quotas. Per-user and global daily caps keep usage inside the free tiers.
+- **Cost control:** the digest runs on Gemini Flash (one call per topic someone follows: 3 a day by default, at most 6) and chat on Flash-Lite with separate quotas. Per-user and global daily caps keep usage inside the free tiers.
 
 ## Quality
 

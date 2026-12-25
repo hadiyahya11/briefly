@@ -11,6 +11,7 @@ from briefly import config, db
 from briefly.cluster import __main__ as cli
 from briefly.cluster.clustering import Cluster
 from briefly.index import store
+from briefly.sources import load_sources
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 
@@ -282,7 +283,7 @@ def test_main_default_runs_every_topic(env, monkeypatch, capsys, spy_cluster_top
 
     out = capsys.readouterr().out
     topics = [topic for topic, _ in spy_cluster_topic]
-    assert set(topics) == {"ai", "science", "sports"}
+    assert set(topics) == {t.key for t in load_sources()}
     assert "== sports: 0 articles · 0 clusters" in out
     assert "Comet spotted" in out
     assert "\n\n== " in out  # reports separated by a blank line

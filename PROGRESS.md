@@ -12,8 +12,8 @@ Where Briefly stands against the milestones in the plan. Update this file at the
 | 3 | Digest (Gemini) | Done 2026-12-09 |
 | 4 | Telegram bot | Done 2026-12-14 |
 | 5 | Smarter answers and capacity | Done 2026-12-15 |
-| 6 | Multi-user product | Steps 1–3 done 2026-12-21 (users, delivery, privacy, caps, /stats); topic catalog + wrap-up deferred until after the deploy |
-| 7 | Deploy and showcase | Live 2026-12-21 on a GCP e2-micro (Docker, us-central1); README done; GIF, monitoring, final mock interview pending |
+| 6 | Multi-user product | Steps 1–3 done 2026-12-21 (users, delivery, privacy, caps, /stats); 2026-12-25: /stories (3 or 5) and 3 new topics; M6 doc pending |
+| 7 | Deploy and showcase | Live 2026-12-21 on a GCP e2-micro (Docker, us-central1); README done; 2026-12-25: auto-deploy from GitHub Actions; GIF, M7 doc, mock-interview doc pending |
 
 ## Done so far
 
@@ -147,6 +147,24 @@ Target: demo-ready around 2026-12-15.
 - **Per-chat FIFO queue** instead of the 10 s cooldown (max 3 waiting); plain follow-ups resolved when their turn comes.
 - 1625 tests passing.
 - Study doc: `docs/milestones/M5-smarter-answers.md`.
+
+### After launch (2026-12-25, agent-implemented)
+- **Live for 3 days without a restart:** daily digests, ingest every 4 h, 2 users. Logs show Telegram polling drops (`NetworkError`, PTB retries) and Gemini 503/504 most mornings, absorbed by the fallback model.
+- **Auto-deploy (M7 step 2):**
+  - the `deploy` job in `.github/workflows/tests.yml` runs after pytest on a push to main (or by hand with a sha, for rollback);
+  - it SSHes with a deploy key whose forced command is `scripts/deploy.sh` (`restrict`, pinned known_hosts);
+  - the script resets to the tested sha, builds, and restarts only if the image or config changed;
+  - it then waits for `bot ready:` plus 30 s with no restart;
+  - a docs-only push leaves the bot running. A code push takes about 3 min 20 s.
+- **Web search when asked:**
+  - `asks_for_search` (a narrow regex: "search for", "google it", "look it up", "any updates", "what's the latest on", "what happened next", "since then"…) adds the `asked` trigger;
+  - the prompt now flags a search when a story fact is missing from the articles.
+  - Fixes the live miss on "Check what happened next".
+- **`/stories`:** each user chooses 3 or 5 stories per topic. The digest is still built once with 5; it is trimmed at send time and the header rebuilt.
+- **Topic catalog:**
+  - **New topics:** `business`, `world` and `climate`, with 16 new feeds (32 in all). 98.6% of full-text articles have ≥500 characters.
+  - **Opt-in:** the new topics are opt-in (`DEFAULT_TOPICS` = ai/science/sports), so Gemini usage only grows when someone follows them.
+  - **First clustering run (Christmas Day):** world had 7 multi-source stories, business 2, climate 0. Re-check climate on a weekday.
 
 ## Next steps
 **Goal (user, 2026-12-15):** a public link recruiters can try, built like a product.

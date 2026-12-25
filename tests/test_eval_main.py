@@ -18,6 +18,7 @@ from briefly.eval import __main__ as cli
 from briefly.eval.label import read_labels, write_labels
 from briefly.index import store
 from briefly.llm.client import FakeLLM, LLMError
+from briefly.sources import load_sources
 from eval_helpers import NOW, add_article, at_angle, upsert
 
 ORIGINAL_FAKE_LABELS_FILE = cli.FAKE_LABELS_FILE
@@ -144,7 +145,8 @@ def test_sample_label_fake_writes_every_pair_to_given_path(env, monkeypatch, cap
     assert by_key[(env.ids[0], env.ids[1])] is True  # overlapping titles
     assert by_key[(env.ids[0], env.ids[5])] is False
     out = capsys.readouterr().out
-    assert "sampled 15 pairs from windows ai=6, science=0, sports=0 articles" in out
+    windows = ", ".join(f"{t.key}={6 if t.key == 'ai' else 0}" for t in load_sources())
+    assert f"sampled 15 pairs from windows {windows} articles" in out
     assert f"wrote 15 pairs to {env.labels}" in out
     assert "failed batches 0 · LLM requests 1" in out
     assert "borderline" in out and "far" in out  # bucket distribution table

@@ -14,6 +14,7 @@ from briefly.digest import __main__ as cli
 from briefly.digest.digest import Digest, DigestStory, fake_digest_llm
 from briefly.index import store
 from briefly.llm.client import FakeLLM, GeminiClient, LLMError
+from briefly.sources import load_sources
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 
@@ -131,7 +132,8 @@ def test_fake_run_prints_and_saves_every_topic(env, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "== AI & Tech: 2 stories · model fake-echo · saved as digest #" in out
     assert "== Science: 1 stories" in out
-    assert out.rstrip().endswith("topics: 2 ok · 1 empty · 0 failed · LLM calls: 2")
+    empty = len(load_sources()) - 2  # only ai and science have clusters
+    assert out.rstrip().endswith(f"topics: 2 ok · {empty} empty · 0 failed · LLM calls: 2")
     assert digest_count(env.db_path) == 2
 
 

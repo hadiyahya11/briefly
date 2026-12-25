@@ -8,7 +8,7 @@ surfacing later as a missing story.
 Example:
     >>> topics = load_sources()
     >>> [t.key for t in topics]
-    ['ai', 'science', 'sports']
+    ['ai', 'science', 'sports', 'business', 'world', 'climate']
 """
 from dataclasses import dataclass
 from pathlib import Path

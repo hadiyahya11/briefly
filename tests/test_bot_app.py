@@ -35,6 +35,7 @@ from briefly.digest.digest import fake_digest_llm
 from briefly.index import store
 from briefly.llm.client import FakeLLM, LLMError
 from briefly.llm.schemas import ChatAnswer
+from briefly.sources import load_sources
 from bot_helpers import (
     AI,
     NOW,
@@ -4865,3 +4866,64 @@ def test_public_commands_list_stories_after_topics():
     names = [c.command for c in app.PUBLIC_COMMANDS]
 
     assert names.index("stories") == names.index("topics") + 1
+
+
+# the packaged catalog with the real config.DEFAULT_TOPICS
+
+
+CATALOG_KEYS = ["ai", "science", "sports", "business", "world", "climate"]
+
+
+@pytest.fixture
+def catalog_state(open_state):
+    """open_state with the packaged sources.yaml and the real DEFAULT_TOPICS."""
+    open_state.topics = load_sources()
+    open_state.default_topics = config.DEFAULT_TOPICS
+    return open_state
+
+
+def test_config_default_topics_are_the_original_three():
+    assert config.DEFAULT_TOPICS == ("ai", "science", "sports")
+
+
+def test_catalog_user_with_null_topics_gets_the_original_three(catalog_state):
+    assert [t.key for t in catalog_state.user_topics(make_user(1, None))] == ["ai", "science", "sports"]
+
+
+def test_catalog_no_user_gets_the_original_three(catalog_state):
+    assert [t.key for t in catalog_state.user_topics(None)] == ["ai", "science", "sports"]
+
+
+def test_catalog_user_can_choose_a_new_topic(catalog_state):
+    assert [t.key for t in catalog_state.user_topics(make_user(1, ("climate", "ai")))] == ["ai", "climate"]
+
+
+@pytest.mark.parametrize("stored", [("weather",), ("weather", "markets")])
+def test_catalog_only_unknown_keys_fall_back_to_the_defaults(catalog_state, stored):
+    assert [t.key for t in catalog_state.user_topics(make_user(1, stored))] == ["ai", "science", "sports"]
+
+
+def test_catalog_unknown_key_is_dropped_and_known_ones_kept(catalog_state):
+    topics = catalog_state.user_topics(make_user(1, ("weather", "world", "sports")))
+
+    assert [t.key for t in topics] == ["sports", "world"]
+
+
+def test_catalog_topics_picker_ticks_the_defaults_and_offers_every_topic(catalog_state):
+    bot = StubBot()
+
+    run(app.topics_command(make_update(bot, "/topics"), make_context(bot, catalog_state)))
+
+    ((_, _, kwargs),) = bot.sent
+    markup = kwargs["reply_markup"]
+    assert [data for _, data in buttons(markup)] == [f"t:{key}" for key in CATALOG_KEYS] + ["t:done"]
+    assert ticked(markup) == ["ai", "science", "sports"]
+
+
+def test_catalog_picker_for_a_stored_unknown_key_ticks_the_defaults(catalog_state):
+    pipeline.save_user_topics(catalog_state.db_path, CHAT, ["weather"], NOW)
+    bot = StubBot()
+
+    run(app.topics_command(make_update(bot, "/topics"), make_context(bot, catalog_state)))
+
+    assert ticked(bot.sent[0][2]["reply_markup"]) == ["ai", "science", "sports"]

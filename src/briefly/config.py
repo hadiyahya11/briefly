@@ -201,9 +201,14 @@ ACCESS_MODE = os.getenv("ACCESS_MODE", "open").strip().lower() or "open"
 # blocked the bot) don't count, so their slots free up; one who comes back is
 # reactivated even when the bot is full (the slot was theirs).
 MAX_USERS = 100
-# Topics a user gets until they pick their own (users.topics is NULL).
-# None = every topic in sources.yaml (config can't read the catalog: sources.py imports config).
-DEFAULT_TOPICS: tuple[str, ...] | None = None
+# Topics a user gets until they pick their own (users.topics is NULL), and
+# the ones ticked in the picker of a new user. None = every topic in
+# sources.yaml (config can't read the catalog: sources.py imports config).
+# Kept at the original three when business/world/climate were added
+# (2026-12-25): with None, every user who never opened /topics would suddenly
+# get twice the messages, and each followed topic is one more daily Flash call
+# against its small quota. The new topics are opt-in from /topics.
+DEFAULT_TOPICS: tuple[str, ...] | None = ("ai", "science", "sports")
 # The access gate runs on every update; it writes a known user's last_seen_at
 # at most this often (an in-memory timestamp per chat skips the write otherwise).
 USER_SEEN_UPDATE_MINUTES = 10
